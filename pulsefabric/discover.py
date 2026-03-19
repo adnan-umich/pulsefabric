@@ -1,0 +1,87 @@
+"""Discover nodes in a Slurm partition via sinfo."""
+
+import re
+import subprocess
+
+
+def expand_hostlist(hostlist: str) -> list[str]:
+    """Expand Slurm bracket notation like gl[1700-1713,1715-1723] into individual hostnames."""
+    m = re.match(r"^([a-zA-Z]+)\[(.+)\]$", hostlist)
+    if not m:
+        return [hostlist]
+
+    prefix = m.group(1)
+    ranges_str = m.group(2)
+    nodes: list[str] = []
+    for part in ranges_str.split(","):
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            width = len(lo)  # preserve zero-padding
+            for num in range(int(lo), int(hi) + 1):
+                nodes.append(f"{prefix}{str(num).zfill(width)}")
+        else:
+            nodes.append(f"{prefix}{part}")
+    return nodes
+
+
+def discover_nodes(partition: str) -> list[str]:
+    """Query sinfo and return sorted list of usable nodes in the partition.
+
+    A node is usable if its state contains 'idle' or 'mix' (not down/drain/alloc).
+    """
+    result = subprocess.run(
+        ["sinfo", "-p", partition, "-h", "-N", "-o", "%N %t"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"sinfo failed: {result.stderr.strip()}")
+
+    seen: set[str] = set()
+    nodes: list[str] = []
+
+    for line in result.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        hostname, state = parts[0], parts[1]
+        # Accept idle, mix, and their * variants (e.g. idle*, mix*)
+        if not re.match(r"^(idle|mix)", state):
+            continue
+        # sinfo -N lists one node per line; no bracket expansion needed
+        if hostname not in seen:
+            seen.add(hostname)
+            nodes.append(hostname)
+
+    nodes.sort()
+    return nodes
+
+
+def expand_nodelist_string(nodelist_str: str) -> list[str]:
+    """Expand a comma-separated sinfo NODELIST field which may contain bracket notation.
+
+    Example: 'gl[1700-1713,1715-1723],gl1714' → list of all individual hostnames.
+    """
+    all_nodes: list[str] = []
+    # Split carefully — commas inside brackets should not split
+    tokens: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in nodelist_str:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            tokens.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    if current:
+        tokens.append("".join(current))
+
+    for token in tokens:
+        all_nodes.extend(expand_hostlist(token.strip()))
+
+    return sorted(set(all_nodes))
