@@ -6,7 +6,7 @@ import time
 import click
 
 from .db import get_connection, get_experiments, init_db
-from .discover import discover_nodes
+from .discover import discover_nodes, sample_nodes
 from .runner import run_experiment
 
 
@@ -31,7 +31,10 @@ def cli():
 @click.option("--binary", default=None, help="Path to mpi_fabric_check binary")
 @click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
 @click.option("--timeout", default=300, show_default=True, help="Timeout per pair run (seconds)")
-def run(partition, repeats, link_rate, parallel, binary, db_path, timeout):
+@click.option("--sample", default=100.0, show_default=True, help="Percentage of nodes to test (1-100)")
+@click.option("--seed", default=None, type=int, help="Random seed for reproducible sampling")
+@click.option("--dry-run", is_flag=True, default=False, help="Show plan without running benchmarks")
+def run(partition, repeats, link_rate, parallel, binary, db_path, timeout, sample, seed, dry_run):
     """Run a full fabric benchmark experiment."""
     click.echo(f"Discovering nodes in partition '{partition}'...")
     try:
@@ -44,6 +47,11 @@ def run(partition, repeats, link_rate, parallel, binary, db_path, timeout):
         click.echo(f"Need at least 2 usable nodes, found {len(nodes)}: {nodes}", err=True)
         sys.exit(1)
 
+    total_discovered = len(nodes)
+    if sample < 100.0:
+        nodes = sample_nodes(nodes, percent=sample, seed=seed)
+        click.echo(f"Sampled {len(nodes)}/{total_discovered} nodes ({sample:.0f}%, seed={seed})")
+
     n = len(nodes)
     n_pairs = n * (n - 1) // 2
     total_runs = n_pairs * repeats
@@ -51,6 +59,15 @@ def run(partition, repeats, link_rate, parallel, binary, db_path, timeout):
     click.echo(f"Found {n} nodes: {nodes[0]} … {nodes[-1]}")
     click.echo(f"Pairs: {n_pairs} | Repeats: {repeats} | Total runs: {total_runs}")
     click.echo(f"Link rate: {link_rate} Gb/s | Max parallel: {parallel}")
+
+    if dry_run:
+        click.echo()
+        click.echo("Nodes:")
+        for node in nodes:
+            click.echo(f"  {node}")
+        click.echo("\n[dry-run] No benchmarks executed.")
+        return
+
     click.echo()
 
     t0 = time.time()

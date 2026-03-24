@@ -159,6 +159,11 @@ def compute_and_store_summary(
     conn.commit()
 
 
+def get_experiment_by_id(conn: sqlite3.Connection, experiment_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM experiments WHERE id = ?", (experiment_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def get_experiments(conn: sqlite3.Connection, partition: str | None = None) -> list[dict]:
     if partition:
         rows = conn.execute(

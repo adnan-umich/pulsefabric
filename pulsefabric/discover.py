@@ -1,5 +1,7 @@
 """Discover nodes in a Slurm partition via sinfo."""
 
+import math
+import random
 import re
 import subprocess
 
@@ -56,6 +58,29 @@ def discover_nodes(partition: str) -> list[str]:
 
     nodes.sort()
     return nodes
+
+
+def sample_nodes(
+    nodes: list[str],
+    percent: float = 100.0,
+    seed: int | None = None,
+) -> list[str]:
+    """Return a random subset of *nodes* based on *percent* coverage (1–100).
+
+    Always returns at least 2 nodes (the minimum for a pair test).
+    The list is sorted for deterministic pair ordering.
+    """
+    if percent >= 100.0:
+        return sorted(nodes)
+    if percent <= 0.0:
+        raise ValueError("--sample must be between 1 and 100")
+
+    k = max(2, math.ceil(len(nodes) * percent / 100.0))
+    k = min(k, len(nodes))  # can't sample more than available
+
+    rng = random.Random(seed)
+    sampled = rng.sample(sorted(nodes), k)
+    return sorted(sampled)
 
 
 def expand_nodelist_string(nodelist_str: str) -> list[str]:
