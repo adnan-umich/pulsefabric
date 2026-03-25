@@ -37,7 +37,7 @@ def _reset():
         _job.update(status="idle", progress=0, total=0, msg="", exp_id=None, error=None)
 
 
-def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed, db_path):
+def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed, db_path, engine="mpi_fabric_check"):
     from .discover import discover_nodes, sample_nodes
     from .runner import ExperimentCancelled, run_experiment
 
@@ -46,7 +46,7 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
     job_id = enqueue_job(
         partition=partition, repeats=repeats, link_gbps=link_gbps,
         max_parallel=max_parallel, timeout=timeout, sample_pct=sample_pct,
-        seed=seed, db_path=db_path,
+        seed=seed, engine=engine, db_path=db_path,
     )
 
     try:
@@ -84,6 +84,7 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
             nodes=nodes, partition=partition, repeats=repeats, link_gbps=link_gbps,
             max_parallel=max_parallel, db_path=db_path, timeout=timeout,
             progress_callback=_cb, cancel_event=_cancel_event,
+            engine=engine,
         )
 
         with _lock:
@@ -354,6 +355,19 @@ def create_app(db_path: str) -> Dash:
                                 dcc.Input(id="job-seed", type="number",
                                           placeholder="random", style=dict(width="100%")),
                             ]),
+                            html.Div([
+                                html.Label("Engine"),
+                                dcc.Dropdown(
+                                    id="job-engine",
+                                    options=[
+                                        {"label": "mpi_fabric_check", "value": "mpi_fabric_check"},
+                                        {"label": "osu", "value": "osu"},
+                                    ],
+                                    value="mpi_fabric_check",
+                                    clearable=False,
+                                    style=dict(width="100%"),
+                                ),
+                            ]),
                         ],
                     ),
                     html.Div(
@@ -528,7 +542,7 @@ def create_app(db_path: str) -> Dash:
                 label=(
                     f"#{e['id']}  {e['partition']}  "
                     f"{e['timestamp'][:19]}  "
-                    f"({e['num_nodes']}n \u00d7{e['repeats']}r)"
+                    f"({e['num_nodes']}n \u00d7{e['repeats']}r, {e.get('engine', 'mpi_fabric_check')})"
                 ),
                 value=e["id"],
             )
@@ -1006,11 +1020,12 @@ def create_app(db_path: str) -> Dash:
         State("job-timeout", "value"),
         State("job-sample", "value"),
         State("job-seed", "value"),
+        State("job-engine", "value"),
         State("exp-dd", "value"),
         State("db-path", "data"),
         prevent_initial_call=True,
     )
-    def cb_submit(sub_n, rerun_n, partition, reps, link, par, tout, samp, seed, eid, dbp):
+    def cb_submit(sub_n, rerun_n, partition, reps, link, par, tout, samp, seed, engine, eid, dbp):
         trig = (
             callback_context.triggered[0]["prop_id"].split(".")[0]
             if callback_context.triggered else ""
@@ -1036,6 +1051,7 @@ def create_app(db_path: str) -> Dash:
             partition = exp["partition"]
             reps = exp["repeats"]
             link = exp["link_gbps"]
+            engine = exp.get("engine", "mpi_fabric_check")
             par, tout, samp, seed = 12, 300, 100.0, None
         else:
             if not partition:
@@ -1048,7 +1064,7 @@ def create_app(db_path: str) -> Dash:
                 partition, int(reps or 5), float(link or 100),
                 int(par or 12), int(tout or 300),
                 float(samp or 100), int(seed) if seed else None,
-                dbp,
+                dbp, engine or "mpi_fabric_check",
             ),
             daemon=True,
         ).start()
@@ -1188,7 +1204,7 @@ def create_app(db_path: str) -> Dash:
                 label=(
                     f"#{e['id']}  {e['partition']}  "
                     f"{e['timestamp'][:19]}  "
-                    f"({e['num_nodes']}n \u00d7{e['repeats']}r)"
+                    f"({e['num_nodes']}n \u00d7{e['repeats']}r, {e.get('engine', 'mpi_fabric_check')})"
                 ),
                 value=e["id"],
             )

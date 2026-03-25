@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS experiments (
     partition   TEXT    NOT NULL,
     link_gbps   REAL    NOT NULL,
     num_nodes   INTEGER NOT NULL,
-    repeats     INTEGER NOT NULL
+    repeats     INTEGER NOT NULL,
+    engine      TEXT    NOT NULL DEFAULT 'mpi_fabric_check'
 );
 
 CREATE TABLE IF NOT EXISTS pair_results (
@@ -61,6 +62,10 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # Migrate: add engine column if missing (pre-existing databases)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(experiments)").fetchall()}
+    if "engine" not in cols:
+        conn.execute("ALTER TABLE experiments ADD COLUMN engine TEXT NOT NULL DEFAULT 'mpi_fabric_check'")
     conn.commit()
 
 
@@ -70,11 +75,12 @@ def create_experiment(
     link_gbps: float,
     num_nodes: int,
     repeats: int,
+    engine: str = "mpi_fabric_check",
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO experiments (timestamp, partition, link_gbps, num_nodes, repeats) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (datetime.now(timezone.utc).isoformat(), partition, link_gbps, num_nodes, repeats),
+        "INSERT INTO experiments (timestamp, partition, link_gbps, num_nodes, repeats, engine) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (datetime.now(timezone.utc).isoformat(), partition, link_gbps, num_nodes, repeats, engine),
     )
     conn.commit()
     return cur.lastrowid

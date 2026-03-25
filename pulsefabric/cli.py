@@ -39,7 +39,10 @@ def cli(log_level, log_json):
 @click.option("--sample", default=100.0, show_default=True, help="Percentage of nodes to test (1-100)")
 @click.option("--seed", default=None, type=int, help="Random seed for reproducible sampling")
 @click.option("--dry-run", is_flag=True, default=False, help="Show plan without running benchmarks")
-def run(partition, repeats, link_rate, parallel, binary, db_path, timeout, sample, seed, dry_run):
+@click.option("--engine", default="mpi_fabric_check", show_default=True,
+              type=click.Choice(["mpi_fabric_check", "osu"]),
+              help="Benchmark engine (mpi_fabric_check or osu micro-benchmarks)")
+def run(partition, repeats, link_rate, parallel, binary, db_path, timeout, sample, seed, dry_run, engine):
     """Run a full fabric benchmark experiment."""
     partitions = [p.strip() for p in partition.split(",") if p.strip()]
 
@@ -74,7 +77,7 @@ def run(partition, repeats, link_rate, parallel, binary, db_path, timeout, sampl
 
         click.echo(f"Found {n} nodes: {nodes[0]} … {nodes[-1]}")
         click.echo(f"Pairs: {n_pairs} | Repeats: {repeats} | Total runs: {total_runs}")
-        click.echo(f"Link rate: {link_rate} Gb/s | Max parallel: {parallel}")
+        click.echo(f"Link rate: {link_rate} Gb/s | Max parallel: {parallel} | Engine: {engine}")
 
         if dry_run:
             click.echo()
@@ -97,6 +100,7 @@ def run(partition, repeats, link_rate, parallel, binary, db_path, timeout, sampl
             db_path=db_path,
             timeout=timeout,
             progress_callback=_progress,
+            engine=engine,
         )
         elapsed = time.time() - t0
 
@@ -136,12 +140,13 @@ def history(db_path, partition):
         click.echo("No experiments found.")
         return
 
-    click.echo(f"{'ID':>4}  {'Timestamp':<26}  {'Partition':<12}  {'Nodes':>5}  {'Repeats':>7}  {'Link(Gb/s)':>10}")
-    click.echo("-" * 75)
+    click.echo(f"{'ID':>4}  {'Timestamp':<26}  {'Partition':<12}  {'Nodes':>5}  {'Repeats':>7}  {'Link(Gb/s)':>10}  {'Engine':<18}")
+    click.echo("-" * 95)
     for exp in experiments:
+        eng = exp.get('engine', 'mpi_fabric_check')
         click.echo(
             f"{exp['id']:>4}  {exp['timestamp']:<26}  {exp['partition']:<12}  "
-            f"{exp['num_nodes']:>5}  {exp['repeats']:>7}  {exp['link_gbps']:>10.0f}"
+            f"{exp['num_nodes']:>5}  {exp['repeats']:>7}  {exp['link_gbps']:>10.0f}  {eng:<18}"
         )
 
 
@@ -169,11 +174,14 @@ def delete(experiment_id, db_path):
               type=click.Choice(["avg_latency", "avg_uni", "avg_bidi"]),
               help="Metric to rank worst pairs by")
 @click.option("--parallel", default=12, show_default=True, help="Max simultaneous pair tests")
-@click.option("--binary", default=None, help="Path to mpi_fabric_check binary")
+@click.option("--binary", default=None, help="Path to benchmark binary (or OSU pt2pt dir)")
 @click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
 @click.option("--timeout", default=300, show_default=True, help="Timeout per pair run (seconds)")
 @click.option("--link-rate", "-l", default=100.0, show_default=True, help="Link speed in Gb/s")
-def retest(experiment_id, worst_pct, extra_repeats, metric, parallel, binary, db_path, timeout, link_rate):
+@click.option("--engine", default="mpi_fabric_check", show_default=True,
+              type=click.Choice(["mpi_fabric_check", "osu"]),
+              help="Benchmark engine")
+def retest(experiment_id, worst_pct, extra_repeats, metric, parallel, binary, db_path, timeout, link_rate, engine):
     """Re-test the worst-performing pairs from an experiment."""
     click.echo(f"Adaptive re-test for experiment #{experiment_id} (worst {worst_pct}%, {extra_repeats} extra repeats)")
 
@@ -189,6 +197,7 @@ def retest(experiment_id, worst_pct, extra_repeats, metric, parallel, binary, db
         timeout=timeout,
         link_gbps=link_rate,
         progress_callback=_progress,
+        engine=engine,
     )
     elapsed = time.time() - t0
     click.echo(f"\n\nRe-test complete for experiment #{eid} in {elapsed:.0f}s")

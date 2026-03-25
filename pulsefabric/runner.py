@@ -1,4 +1,4 @@
-"""Run mpi_fabric_check across node pairs and collect results."""
+"""Run fabric benchmarks across node pairs and collect results."""
 
 from __future__ import annotations
 
@@ -19,12 +19,16 @@ from .db import (
     init_db,
     insert_pair_result,
 )
+from .osu import DEFAULT_OSU_DIR, run_osu_pair
 from .scheduler import schedule_rounds
 
 logger = logging.getLogger("pulsefabric.runner")
 
 # Locate the compiled binary relative to the package
 _DEFAULT_BINARY = Path(__file__).resolve().parent.parent / "mpi_fabric_check"
+
+# Supported engine names
+ENGINES = ("mpi_fabric_check", "osu")
 
 
 def _run_single_pair(
@@ -36,11 +40,19 @@ def _run_single_pair(
     extra_args: list[str] | None = None,
     max_retries: int = 3,
     backoff_base: float = 2.0,
+    engine: str = "mpi_fabric_check",
 ) -> dict:
-    """Execute one mpi_fabric_check run between two nodes with retry logic.
+    """Execute one benchmark run between two nodes with retry logic.
 
     On failure, retries up to *max_retries* times with exponential backoff.
+    When *engine* is ``"osu"``, delegates to the OSU module instead.
     """
+    if engine == "osu":
+        return run_osu_pair(
+            node_a, node_b, link_gbps, binary, timeout,
+            max_retries=max_retries, backoff_base=backoff_base,
+        )
+
     cmd = [
         "mpirun",
         "--oversubscribe",
@@ -117,16 +129,25 @@ def run_experiment(
     progress_callback=None,
     cancel_event: threading.Event | None = None,
     msg_sizes: list[int] | None = None,
+    engine: str = "mpi_fabric_check",
 ) -> int:
     """Run a full experiment: all pairs × repeats, store results, return experiment_id.
 
     If *cancel_event* is set during execution the current round finishes and
     the experiment stops early.  Partial results already stored are kept and
     summarised.
+
+    *engine* selects the benchmark tool: ``"mpi_fabric_check"`` (default) or
+    ``"osu"`` (OSU Micro-Benchmarks pt2pt suite).
     """
-    binary = binary or str(_DEFAULT_BINARY)
-    if not os.path.isfile(binary):
-        raise FileNotFoundError(f"Benchmark binary not found: {binary}")
+    if engine == "osu":
+        binary = binary or str(DEFAULT_OSU_DIR)
+        if not os.path.isdir(binary):
+            raise FileNotFoundError(f"OSU pt2pt directory not found: {binary}")
+    else:
+        binary = binary or str(_DEFAULT_BINARY)
+        if not os.path.isfile(binary):
+            raise FileNotFoundError(f"Benchmark binary not found: {binary}")
 
     extra_args: list[str] = []
     if msg_sizes:
@@ -135,7 +156,7 @@ def run_experiment(
     conn = get_connection(db_path)
     init_db(conn)
 
-    experiment_id = create_experiment(conn, partition, link_gbps, len(nodes), repeats)
+    experiment_id = create_experiment(conn, partition, link_gbps, len(nodes), repeats, engine=engine)
 
     rounds = schedule_rounds(nodes)
     total_pairs = sum(len(r) for r in rounds)
@@ -155,7 +176,8 @@ def run_experiment(
                 futures = {}
                 for node_a, node_b in round_pairs:
                     fut = executor.submit(
-                        _run_single_pair, node_a, node_b, link_gbps, binary, timeout, extra_args
+                        _run_single_pair, node_a, node_b, link_gbps,
+                        binary, timeout, extra_args, engine=engine,
                     )
                     futures[fut] = (node_a, node_b)
 
@@ -212,6 +234,7 @@ def adaptive_retest(
     link_gbps: float = 100.0,
     progress_callback=None,
     cancel_event: threading.Event | None = None,
+    engine: str = "mpi_fabric_check",
 ) -> int:
     """Re-test the worst-performing pairs from an existing experiment.
 
@@ -221,7 +244,10 @@ def adaptive_retest(
     """
     from .db import get_pair_summary
 
-    binary = binary or str(_DEFAULT_BINARY)
+    if engine == "osu":
+        binary = binary or str(DEFAULT_OSU_DIR)
+    else:
+        binary = binary or str(_DEFAULT_BINARY)
 
     conn = get_connection(db_path)
     init_db(conn)
@@ -259,7 +285,8 @@ def adaptive_retest(
             futures = {}
             for node_a, node_b in worst_pairs:
                 fut = executor.submit(
-                    _run_single_pair, node_a, node_b, link_gbps, binary, timeout
+                    _run_single_pair, node_a, node_b, link_gbps,
+                    binary, timeout, engine=engine,
                 )
                 futures[fut] = (node_a, node_b)
 

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS job_queue (
     timeout     INTEGER NOT NULL DEFAULT 300,
     sample_pct  REAL NOT NULL DEFAULT 100.0,
     seed        INTEGER,
+    engine      TEXT NOT NULL DEFAULT 'mpi_fabric_check',
     experiment_id INTEGER,
     message     TEXT,
     finished_at TEXT
@@ -43,6 +44,10 @@ def _get_conn(db_path: str | Path | None = None) -> sqlite3.Connection:
 def init_job_queue(db_path: str | None = None) -> None:
     conn = _get_conn(db_path)
     conn.executescript(JOB_SCHEMA)
+    # Migrate: add engine column if missing (pre-existing databases)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(job_queue)").fetchall()}
+    if "engine" not in cols:
+        conn.execute("ALTER TABLE job_queue ADD COLUMN engine TEXT NOT NULL DEFAULT 'mpi_fabric_check'")
     conn.commit()
     conn.close()
 
@@ -55,17 +60,18 @@ def enqueue_job(
     timeout: int = 300,
     sample_pct: float = 100.0,
     seed: int | None = None,
+    engine: str = "mpi_fabric_check",
     db_path: str | None = None,
 ) -> int:
     conn = _get_conn(db_path)
     conn.executescript(JOB_SCHEMA)
     cur = conn.execute(
         "INSERT INTO job_queue "
-        "(created_at, status, partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed) "
-        "VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+        "(created_at, status, partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed, engine) "
+        "VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             datetime.now(timezone.utc).isoformat(),
-            partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed,
+            partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed, engine,
         ),
     )
     conn.commit()
