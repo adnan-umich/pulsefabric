@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -19,6 +21,8 @@ from .db import (
 )
 from .scheduler import schedule_rounds
 
+logger = logging.getLogger("pulsefabric.runner")
+
 # Locate the compiled binary relative to the package
 _DEFAULT_BINARY = Path(__file__).resolve().parent.parent / "mpi_fabric_check"
 
@@ -29,8 +33,14 @@ def _run_single_pair(
     link_gbps: float,
     binary: str,
     timeout: int,
+    extra_args: list[str] | None = None,
+    max_retries: int = 3,
+    backoff_base: float = 2.0,
 ) -> dict:
-    """Execute one mpi_fabric_check run between two nodes. Returns parsed result or error."""
+    """Execute one mpi_fabric_check run between two nodes with retry logic.
+
+    On failure, retries up to *max_retries* times with exponential backoff.
+    """
     cmd = [
         "mpirun",
         "--oversubscribe",
@@ -39,41 +49,56 @@ def _run_single_pair(
         binary,
         str(link_gbps),
     ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if result.returncode != 0:
+    if extra_args:
+        cmd.extend(extra_args)
+
+    last_error = ""
+    for attempt in range(1, max_retries + 1):
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if result.returncode != 0:
+                last_error = f"mpirun returned {result.returncode}: {result.stderr[:500]}"
+                if attempt < max_retries:
+                    time.sleep(backoff_base ** (attempt - 1))
+                    continue
+                return {
+                    "ok": False,
+                    "node_a": node_a,
+                    "node_b": node_b,
+                    "error": last_error,
+                    "attempts": attempt,
+                }
+            parsed = pf_parser.parse_output(result.stdout)
             return {
-                "ok": False,
+                "ok": True,
                 "node_a": node_a,
                 "node_b": node_b,
-                "error": f"mpirun returned {result.returncode}: {result.stderr[:500]}",
+                "parsed": parsed,
+                "attempts": attempt,
             }
-        parsed = pf_parser.parse_output(result.stdout)
-        return {
-            "ok": True,
-            "node_a": node_a,
-            "node_b": node_b,
-            "parsed": parsed,
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "node_a": node_a,
-            "node_b": node_b,
-            "error": f"Timeout after {timeout}s",
-        }
-    except Exception as e:
-        return {
-            "ok": False,
-            "node_a": node_a,
-            "node_b": node_b,
-            "error": str(e),
-        }
+        except subprocess.TimeoutExpired:
+            last_error = f"Timeout after {timeout}s"
+            if attempt < max_retries:
+                time.sleep(backoff_base ** (attempt - 1))
+                continue
+        except Exception as e:
+            last_error = str(e)
+            if attempt < max_retries:
+                time.sleep(backoff_base ** (attempt - 1))
+                continue
+
+    return {
+        "ok": False,
+        "node_a": node_a,
+        "node_b": node_b,
+        "error": last_error,
+        "attempts": max_retries,
+    }
 
 
 class ExperimentCancelled(Exception):
@@ -91,6 +116,7 @@ def run_experiment(
     timeout: int = 300,
     progress_callback=None,
     cancel_event: threading.Event | None = None,
+    msg_sizes: list[int] | None = None,
 ) -> int:
     """Run a full experiment: all pairs × repeats, store results, return experiment_id.
 
@@ -101,6 +127,10 @@ def run_experiment(
     binary = binary or str(_DEFAULT_BINARY)
     if not os.path.isfile(binary):
         raise FileNotFoundError(f"Benchmark binary not found: {binary}")
+
+    extra_args: list[str] = []
+    if msg_sizes:
+        extra_args += ["--sizes", ",".join(str(s) for s in msg_sizes)]
 
     conn = get_connection(db_path)
     init_db(conn)
@@ -125,7 +155,7 @@ def run_experiment(
                 futures = {}
                 for node_a, node_b in round_pairs:
                     fut = executor.submit(
-                        _run_single_pair, node_a, node_b, link_gbps, binary, timeout
+                        _run_single_pair, node_a, node_b, link_gbps, binary, timeout, extra_args
                     )
                     futures[fut] = (node_a, node_b)
 
@@ -149,9 +179,9 @@ def run_experiment(
                         )
                     else:
                         failures += 1
-                        print(
-                            f"  FAIL {node_a} ↔ {node_b} run {repeat}: {result['error']}",
-                            file=sys.stderr,
+                        logger.warning(
+                            "FAIL %s ↔ %s run %d: %s",
+                            node_a, node_b, repeat, result["error"],
                         )
 
                     if progress_callback:
@@ -167,4 +197,88 @@ def run_experiment(
     if cancelled:
         raise ExperimentCancelled(experiment_id)
 
+    return experiment_id
+
+
+def adaptive_retest(
+    experiment_id: int,
+    worst_pct: float = 20.0,
+    extra_repeats: int = 10,
+    metric: str = "avg_latency",
+    max_parallel: int = 12,
+    binary: str | None = None,
+    db_path: str | None = None,
+    timeout: int = 300,
+    link_gbps: float = 100.0,
+    progress_callback=None,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """Re-test the worst-performing pairs from an existing experiment.
+
+    Identifies the worst *worst_pct* % of pairs by *metric*, then runs
+    *extra_repeats* additional tests on just those pairs. Results are
+    appended to the same experiment.
+    """
+    from .db import get_pair_summary
+
+    binary = binary or str(_DEFAULT_BINARY)
+
+    conn = get_connection(db_path)
+    init_db(conn)
+    summaries = get_pair_summary(conn, experiment_id)
+
+    if not summaries:
+        conn.close()
+        return experiment_id
+
+    # Sort by metric: worst first
+    reverse = "latency" in metric  # high latency = worst
+    summaries.sort(key=lambda s: s.get(metric, 0) or 0, reverse=reverse)
+
+    # Take worst N%
+    import math
+    n_worst = max(1, math.ceil(len(summaries) * worst_pct / 100))
+    worst_pairs = [(s["node_a"], s["node_b"]) for s in summaries[:n_worst]]
+
+    # Determine next run_number offset
+    existing_max = conn.execute(
+        "SELECT MAX(run_number) FROM pair_results WHERE experiment_id = ?",
+        (experiment_id,),
+    ).fetchone()[0] or 0
+
+    total_runs = len(worst_pairs) * extra_repeats
+    completed = 0
+
+    for repeat_offset in range(1, extra_repeats + 1):
+        if cancel_event and cancel_event.is_set():
+            break
+
+        run_num = existing_max + repeat_offset
+
+        with ProcessPoolExecutor(max_workers=min(max_parallel, len(worst_pairs))) as executor:
+            futures = {}
+            for node_a, node_b in worst_pairs:
+                fut = executor.submit(
+                    _run_single_pair, node_a, node_b, link_gbps, binary, timeout
+                )
+                futures[fut] = (node_a, node_b)
+
+            for fut in as_completed(futures):
+                node_a, node_b = futures[fut]
+                result = fut.result()
+                completed += 1
+
+                if result["ok"]:
+                    mid = result["parsed"]["midpoint"]
+                    insert_pair_result(
+                        conn, experiment_id, node_a, node_b, run_num,
+                        mid["latency_us"], mid["uni_gbps"], mid["bidi_gbps"],
+                        result["parsed"]["all_sizes"],
+                    )
+
+                if progress_callback:
+                    progress_callback(completed, total_runs, node_a, node_b, run_num, result.get("ok", False))
+
+    compute_and_store_summary(conn, experiment_id)
+    conn.close()
     return experiment_id

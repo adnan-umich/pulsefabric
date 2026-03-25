@@ -4,7 +4,7 @@ import threading
 
 import numpy as np
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, State, callback_context, dcc, html, no_update
+from dash import Dash, Input, Output, State, callback_context, dcc, html, no_update, clientside_callback
 
 from .db import (
     delete_experiment,
@@ -12,11 +12,15 @@ from .db import (
     get_experiment_by_id,
     get_experiments,
     get_nodes_for_experiment,
+    get_pair_full_results,
     get_pair_history,
     get_pair_runs,
     get_pair_summary,
     init_db,
 )
+from .topology import get_topology, rack_for_node, nodes_by_rack
+from .health import compute_health_score, format_health_badge
+from .jobqueue import enqueue_job, update_job, init_job_queue
 
 # ═══════════════════════════════════════════════════════════════════════
 # Background job state
@@ -37,7 +41,16 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
     from .discover import discover_nodes, sample_nodes
     from .runner import ExperimentCancelled, run_experiment
 
+    # persist job submission
+    init_job_queue(db_path)
+    job_id = enqueue_job(
+        partition=partition, repeats=repeats, link_gbps=link_gbps,
+        max_parallel=max_parallel, timeout=timeout, sample_pct=sample_pct,
+        seed=seed, db_path=db_path,
+    )
+
     try:
+        update_job(job_id, status="running", db_path=db_path)
         with _lock:
             _job.update(status="discovering", msg=f"Discovering nodes in '{partition}'\u2026")
 
@@ -45,6 +58,7 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
         if len(nodes) < 2:
             with _lock:
                 _job.update(status="error", error=f"Need \u2265 2 nodes, found {len(nodes)}")
+            update_job(job_id, status="error", message=f"Need >= 2 nodes, found {len(nodes)}", db_path=db_path)
             return
 
         if sample_pct < 100.0:
@@ -77,6 +91,8 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
                 status="complete", exp_id=eid,
                 msg=f"Experiment #{eid} complete  ({n} nodes, {npairs} pairs)",
             )
+        update_job(job_id, status="complete", experiment_id=eid,
+                   message=f"Experiment #{eid} complete", db_path=db_path)
     except ExperimentCancelled as exc:
         eid = exc.args[0] if exc.args else None
         with _lock:
@@ -84,9 +100,12 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
                 status="stopped", exp_id=eid,
                 msg=f"Experiment #{eid} stopped by user (partial results saved)",
             )
+        update_job(job_id, status="stopped", experiment_id=eid,
+                   message=f"Stopped by user", db_path=db_path)
     except Exception as exc:
         with _lock:
             _job.update(status="error", error=str(exc), msg=f"Error: {exc}")
+        update_job(job_id, status="error", message=str(exc), db_path=db_path)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -203,6 +222,7 @@ def create_app(db_path: str) -> Dash:
             )
 
     app.layout = html.Div(
+        id="app-container",
         style=dict(fontFamily="Segoe UI, Roboto, sans-serif", margin="0 40px 20px", maxWidth="1400px"),
         children=[
             # decorative heatmap banner
@@ -216,11 +236,15 @@ def create_app(db_path: str) -> Dash:
                 children=_banner_cells,
             ),
             # header
-            html.H1("PulseFabric \u2014 Fabric Health", style=dict(marginBottom="4px")),
-            html.P(
-                "Explore node-to-node fabric performance.  Click any heatmap cell for run-level details.",
-                style=dict(color="#666", marginTop=0),
-            ),
+            html.Div(style=dict(display="flex", justifyContent="space-between", alignItems="center"), children=[
+                html.Div([
+                    html.H1("PulseFabric \u2014 Fabric Health", style=dict(marginBottom="4px")),
+                    html.P(
+                        "Explore node-to-node fabric performance.  Click any heatmap cell for run-level details.",
+                        style=dict(color="#666", marginTop=0),
+                    ),
+                ])
+            ]),
             html.Hr(),
 
             # ── controls row ──
@@ -239,6 +263,17 @@ def create_app(db_path: str) -> Dash:
                             value="avg_latency", inline=True,
                         ),
                     ]),
+                    html.Div([
+                        html.Label("View", style=dict(fontWeight="600")),
+                        dcc.RadioItems(
+                            id="view-mode",
+                            options=[
+                                {"label": "Heatmap", "value": "heatmap"},
+                                {"label": "Chord", "value": "chord"},
+                            ],
+                            value="heatmap", inline=True,
+                        ),
+                    ]),
                     html.Button(
                         "\u27f3 Refresh", id="refresh-btn", n_clicks=0,
                         style={**_BTN, "backgroundColor": "#3498db", "height": "36px"},
@@ -255,8 +290,13 @@ def create_app(db_path: str) -> Dash:
                         "\U0001f5d1 Delete", id="delete-btn", n_clicks=0,
                         style={**_BTN, "backgroundColor": "#e74c3c", "height": "36px"},
                     ),
+                    html.Button(
+                        "\u2b07 Export CSV", id="export-btn", n_clicks=0,
+                        style={**_BTN, "backgroundColor": "#34495e", "height": "36px"},
+                    ),
                 ],
             ),
+            dcc.Download(id="download-csv"),
             dcc.ConfirmDialog(
                 id="delete-confirm",
                 message="Are you sure you want to delete this experiment? This cannot be undone.",
@@ -392,6 +432,8 @@ def create_app(db_path: str) -> Dash:
                         ),
                         # row 2: trend
                         dcc.Graph(id="dd-trend"),
+                        # row 2b: full message-size curve
+                        dcc.Graph(id="dd-curve"),
                         # row 3: stats + comparison
                         html.Div(
                             style=dict(display="flex", gap="24px", flexWrap="wrap", marginTop="12px"),
@@ -410,11 +452,59 @@ def create_app(db_path: str) -> Dash:
                 ),
             ),
 
+            # ── diff view ──
+            html.Hr(),
+            html.Details([
+                html.Summary("Experiment Diff View", style=dict(fontWeight="700", cursor="pointer", fontSize="16px")),
+                html.Div(style=dict(display="flex", gap="14px", alignItems="flex-end", marginTop="12px"), children=[
+                    html.Div([
+                        html.Label("Experiment A"),
+                        dcc.Dropdown(id="diff-exp-a", style=dict(width="320px")),
+                    ]),
+                    html.Div([
+                        html.Label("Experiment B"),
+                        dcc.Dropdown(id="diff-exp-b", style=dict(width="320px")),
+                    ]),
+                    html.Div([
+                        html.Label("Metric"),
+                        dcc.RadioItems(
+                            id="diff-metric",
+                            options=[{"label": v, "value": k} for k, v in _PRETTY.items()],
+                            value="avg_latency", inline=True,
+                        ),
+                    ]),
+                ]),
+                dcc.Loading(type="circle", children=dcc.Graph(id="diff-heatmap")),
+                html.Div(id="diff-summary", style=dict(marginTop="8px")),
+            ], open=False),
+
+            # ── predictive analytics ──
+            html.Hr(),
+            html.Details([
+                html.Summary("Predictive Analysis", style=dict(fontWeight="700", cursor="pointer", fontSize="16px")),
+                html.Div(style=dict(display="flex", gap="14px", alignItems="flex-end", marginTop="12px"), children=[
+                    html.Div([
+                        html.Label("Metric"),
+                        dcc.RadioItems(
+                            id="predict-metric",
+                            options=[{"label": v, "value": k} for k, v in _PRETTY.items()],
+                            value="avg_latency", inline=True,
+                        ),
+                    ]),
+                    html.Button(
+                        "\U0001f52e Run Prediction", id="predict-btn", n_clicks=0,
+                        style={**_BTN, "backgroundColor": "#8e44ad", "height": "36px"},
+                    ),
+                ]),
+                dcc.Loading(type="dot", children=html.Div(id="predict-results", style=dict(marginTop="12px"))),
+            ], open=False),
+
             # hidden stores + interval
             dcc.Store(id="db-path", data=db_path),
             dcc.Store(id="clicked-pair"),
             dcc.Store(id="job-done", data=0),
             dcc.Interval(id="job-tick", interval=800, disabled=True),
+            dcc.Interval(id="live-tick", interval=3000, disabled=True),
         ],
     )
 
@@ -449,15 +539,17 @@ def create_app(db_path: str) -> Dash:
         val = new_id if new_id else (opts[0]["value"] if opts else None)
         return opts, val
 
-    # 2. Heatmap + experiment-level summary
+    # 2. Heatmap/Chord + experiment-level summary
     @app.callback(
         Output("heatmap", "figure"),
         Output("exp-summary", "children"),
         Input("exp-dd", "value"),
         Input("metric-radio", "value"),
+        Input("view-mode", "value"),
+        Input("live-tick", "n_intervals"),
         State("db-path", "data"),
     )
-    def cb_heatmap(eid, metric, dbp):
+    def cb_heatmap(eid, metric, view_mode, _live_n, dbp):
         empty = go.Figure().update_layout(
             title="No experiment selected",
             xaxis=dict(visible=False), yaxis=dict(visible=False),
@@ -501,26 +593,127 @@ def create_app(db_path: str) -> Dash:
             elif ("latency" in metric and v > wval) or ("latency" not in metric and v < wval):
                 wval, worst = v, pair_lbl
 
-        fig = go.Figure(data=go.Heatmap(
-            z=mat, x=nodes, y=nodes, text=hov, hoverinfo="text",
-            colorscale="RdYlGn", reversescale=("latency" in metric),
-            colorbar=dict(title=_PRETTY.get(metric, metric)),
-            zmin=np.nanmin(mat) if not np.all(np.isnan(mat)) else 0,
-            zmax=np.nanmax(mat) if not np.all(np.isnan(mat)) else 1,
-        ))
-        fig.update_layout(
-            title=f"Node-to-Node {_PRETTY.get(metric, metric)}",
-            xaxis=dict(title="Node", tickangle=45, dtick=1),
-            yaxis=dict(title="Node", autorange="reversed", dtick=1),
-            height=max(500, 60 * n), width=max(600, 60 * n),
-            clickmode="event",
-        )
+        fig = go.Figure()
+        if view_mode == "chord":
+            # ── chord diagram via Plotly Scatter ──
+            import math as _math
+            theta = [2 * _math.pi * k / n for k in range(n)]
+            nx_ = [_math.cos(t) for t in theta]
+            ny_ = [_math.sin(t) for t in theta]
+
+            # colour-scale for links
+            all_finite = [v for v in vals if v is not None]
+            vmin = min(all_finite) if all_finite else 0
+            vmax = max(all_finite) if all_finite else 1
+
+            def _val_rgba(v):
+                t = (v - vmin) / (vmax - vmin) if vmax != vmin else 0.5
+                if "latency" in metric:
+                    t = 1 - t  # green = low latency
+                r = int(231 * (1 - t) + 46 * t)
+                g = int(76 * (1 - t) + 204 * t)
+                b = int(60 * (1 - t) + 113 * t)
+                return f"rgba({r},{g},{b},0.35)"
+
+            # draw arcs as bezier-approximated lines
+            link_x, link_y = [], []
+            for s in summaries:
+                i2, j2 = idx.get(s["node_a"]), idx.get(s["node_b"])
+                if i2 is None or j2 is None:
+                    continue
+                link_x += [nx_[i2], 0, nx_[j2], None]
+                link_y += [ny_[i2], 0, ny_[j2], None]
+
+            fig.add_trace(go.Scatter(
+                x=link_x, y=link_y, mode="lines",
+                line=dict(width=1, color="rgba(150,150,150,0.2)"),
+                hoverinfo="skip",
+            ))
+            # node dots
+            topo_c = get_topology()
+            rack_colors_map = {}
+            _palette = [
+                "#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6",
+                "#1abc9c", "#e67e22", "#34495e", "#d35400", "#7f8c8d",
+            ]
+            for ni, nd in enumerate(nodes):
+                rk_label = rack_for_node(nd, topo_c)
+                if rk_label not in rack_colors_map:
+                    rack_colors_map[rk_label] = _palette[len(rack_colors_map) % len(_palette)]
+
+            node_colors = [rack_colors_map[rack_for_node(nd, topo_c)] for nd in nodes]
+            fig.add_trace(go.Scatter(
+                x=nx_, y=ny_, mode="markers+text", text=nodes,
+                textposition="top center", textfont=dict(size=9),
+                marker=dict(size=12, color=node_colors, line=dict(width=1, color="#fff")),
+                hovertext=[f"{nd} ({rack_for_node(nd, topo_c)})" for nd in nodes],
+                hoverinfo="text",
+            ))
+            fig.update_layout(
+                title=f"Chord — {_PRETTY.get(metric, metric)}",
+                showlegend=False,
+                xaxis=dict(visible=False, scaleanchor="y"),
+                yaxis=dict(visible=False),
+                height=max(500, 40 * n), width=max(600, 40 * n),
+                clickmode="event",
+            )
+        else:
+            # ── heatmap view ──
+            fig = go.Figure(data=go.Heatmap(
+                z=mat, x=nodes, y=nodes, text=hov, hoverinfo="text",
+                colorscale="RdYlGn", reversescale=("latency" in metric),
+                colorbar=dict(title=_PRETTY.get(metric, metric)),
+                zmin=np.nanmin(mat) if not np.all(np.isnan(mat)) else 0,
+                zmax=np.nanmax(mat) if not np.all(np.isnan(mat)) else 1,
+            ))
+            # topology rack annotations
+            topo = get_topology()
+            rack_groups = nodes_by_rack({nd: rack_for_node(nd, topo) for nd in nodes})
+            shapes = []
+            annotations = []
+            _pos = 0
+            for rack_label, rack_nodes in rack_groups.items():
+                idxs = sorted([idx[nd] for nd in rack_nodes if nd in idx])
+                if not idxs:
+                    continue
+                lo, hi = min(idxs) - 0.5, max(idxs) + 0.5
+                shapes.append(dict(
+                    type="rect", xref="x", yref="y",
+                    x0=lo, x1=hi, y0=lo, y1=hi,
+                    line=dict(color="rgba(0,0,0,0.25)", width=2, dash="dot"),
+                    fillcolor="rgba(0,0,0,0)",
+                ))
+                annotations.append(dict(
+                    x=hi, y=lo, xref="x", yref="y",
+                    text=rack_label, showarrow=False,
+                    font=dict(size=9, color="rgba(0,0,0,0.5)"),
+                    xanchor="right", yanchor="bottom",
+                ))
+
+            fig.update_layout(
+                title=f"Node-to-Node {_PRETTY.get(metric, metric)}",
+                xaxis=dict(title="Node", tickangle=45, dtick=1),
+                yaxis=dict(title="Node", autorange="reversed", dtick=1),
+                height=max(500, 60 * n), width=max(600, 60 * n),
+                clickmode="event",
+                shapes=shapes,
+                annotations=annotations,
+            )
 
         # summary cards
         summary = ""
         if vals:
+            # compute health score
+            conn2 = get_connection(dbp)
+            exp_meta = get_experiment_by_id(conn2, eid)
+            conn2.close()
+            _link = exp_meta["link_gbps"] if exp_meta else 100.0
+            hs = compute_health_score(summaries, link_gbps=_link)
+            hb = format_health_badge(hs)
+
             st = _stats(vals)
             cards = [
+                ("Health", hb["text"]),
                 ("Pairs", f"{len(vals)}"),
                 ("Mean", f"{st['mean']:.3f}"),
                 ("Std", f"{st['std']:.3f}"),
@@ -531,14 +724,24 @@ def create_app(db_path: str) -> Dash:
             ]
             if worst:
                 cards.append(("Worst Pair", worst))
+
+            card_children = []
+            for i, (lbl, val) in enumerate(cards):
+                style = dict(_CARD)
+                if i == 0:
+                    style["border"] = f"2px solid {hb['color']}"
+                card_children.append(
+                    html.Div(style=style, children=[
+                        html.Div(lbl, style=dict(fontSize="11px", color="#888", textTransform="uppercase")),
+                        html.Div(val, style=dict(
+                            fontSize="18px", fontWeight="700",
+                            color=hb["color"] if i == 0 else "inherit",
+                        )),
+                    ])
+                )
             summary = html.Div(
                 style=dict(display="flex", gap="12px", flexWrap="wrap", marginTop="8px"),
-                children=[
-                    html.Div(style=_CARD, children=[
-                        html.Div(lbl, style=dict(fontSize="11px", color="#888", textTransform="uppercase")),
-                        html.Div(val, style=dict(fontSize="18px", fontWeight="700")),
-                    ]) for lbl, val in cards
-                ],
+                children=card_children,
             )
         return fig, summary
 
@@ -558,13 +761,14 @@ def create_app(db_path: str) -> Dash:
         p = sorted([a, b])
         return dict(node_a=p[0], node_b=p[1], experiment_id=eid)
 
-    # 4. Drill-down: histogram, box plot, trend, stats, comparison
+    # 4. Drill-down: histogram, box plot, trend, curve, stats, comparison
     @app.callback(
         Output("drilldown", "style"),
         Output("dd-title", "children"),
         Output("dd-hist", "figure"),
         Output("dd-box", "figure"),
         Output("dd-trend", "figure"),
+        Output("dd-curve", "figure"),
         Output("dd-stats", "children"),
         Output("dd-cmp", "children"),
         Input("clicked-pair", "data"),
@@ -575,7 +779,7 @@ def create_app(db_path: str) -> Dash:
         hide = dict(display="none")
         ef = go.Figure()
         if pair is None:
-            return hide, "", ef, ef, ef, "", ""
+            return hide, "", ef, ef, ef, ef, "", ""
 
         na, nb, eid = pair["node_a"], pair["node_b"], pair["experiment_id"]
         rk = _RAW[metric]
@@ -584,10 +788,11 @@ def create_app(db_path: str) -> Dash:
         conn = get_connection(dbp)
         runs = get_pair_runs(conn, eid, na, nb)
         history = get_pair_history(conn, na, nb)
+        full_runs = get_pair_full_results(conn, eid, na, nb)
         conn.close()
 
         if not runs:
-            return hide, "", ef, ef, ef, "", ""
+            return hide, "", ef, ef, ef, ef, "", ""
 
         values = [r[rk] for r in runs]
         rlabels = [f"Run {r['run_number']}" for r in runs]
@@ -746,8 +951,29 @@ def create_app(db_path: str) -> Dash:
                           style=dict(color="#888"))]
         cmp_content = [html.H4("\U0001f4c8 Comparison", style=dict(marginTop="0"))] + cmp
 
+        # ── message-size curve ──
+        cfig = go.Figure()
+        if full_runs:
+            _curve_metric = "uni_gbps" if "uni" in rk else ("bidi_gbps" if "bidi" in rk else "latency_us")
+            for ri, run_data in enumerate(full_runs):
+                sizes = [d["size"] for d in run_data]
+                mvals = [d[_curve_metric] for d in run_data]
+                cfig.add_trace(go.Scatter(
+                    x=sizes, y=mvals, mode="lines+markers",
+                    name=f"Run {ri + 1}", marker=dict(size=5),
+                    line=dict(width=1.5),
+                ))
+            cfig.update_layout(
+                title="Bandwidth / Latency vs Message Size",
+                xaxis=dict(title="Message Size (bytes)", type="log"),
+                yaxis=dict(title=label),
+                height=340, margin=dict(t=40, b=40),
+            )
+        else:
+            cfig.update_layout(title="No per-size data available", height=200)
+
         title = f"{na} \u2194 {nb} \u2014 {label}"
-        return dict(display="block"), title, hfig, bfig, tfig, stats_content, cmp_content
+        return dict(display="block"), title, hfig, bfig, tfig, cfig, stats_content, cmp_content
 
     # 5. Toggle job panel visibility
     @app.callback(
@@ -918,6 +1144,17 @@ def create_app(db_path: str) -> Dash:
             _job["msg"] = "Stopping after current round…"
         return "\u23f3 Stopping\u2026"
 
+    # 8b. Enable/disable live heatmap refresh based on job status
+    @app.callback(
+        Output("live-tick", "disabled"),
+        Input("job-tick", "n_intervals"),
+        Input("job-tick", "disabled"),
+    )
+    def cb_live_toggle(_n, tick_disabled):
+        with _lock:
+            running = _job["status"] in ("discovering", "running")
+        return not running
+
     # 9. Delete experiment — trigger confirm dialog
     @app.callback(
         Output("delete-confirm", "displayed"),
@@ -959,5 +1196,219 @@ def create_app(db_path: str) -> Dash:
         ]
         val = opts[0]["value"] if opts else None
         return opts, val
+
+    # 11. Populate diff dropdowns from same experiment list
+    @app.callback(
+        Output("diff-exp-a", "options"),
+        Output("diff-exp-b", "options"),
+        Input("exp-dd", "options"),
+    )
+    def cb_diff_opts(opts):
+        return opts, opts
+
+    # 11b. CSV export download
+    @app.callback(
+        Output("download-csv", "data"),
+        Input("export-btn", "n_clicks"),
+        State("exp-dd", "value"),
+        State("db-path", "data"),
+        prevent_initial_call=True,
+    )
+    def cb_export(_, eid, dbp):
+        if eid is None:
+            return no_update
+        from .export import export_csv
+        content = export_csv(eid, dbp)
+        return dict(content=content, filename=f"pulsefabric_exp{eid}.csv")
+
+    # 12. Diff heatmap
+    @app.callback(
+        Output("diff-heatmap", "figure"),
+        Output("diff-summary", "children"),
+        Input("diff-exp-a", "value"),
+        Input("diff-exp-b", "value"),
+        Input("diff-metric", "value"),
+        State("db-path", "data"),
+    )
+    def cb_diff(eid_a, eid_b, metric, dbp):
+        ef = go.Figure()
+        if eid_a is None or eid_b is None or eid_a == eid_b:
+            ef.update_layout(title="Select two different experiments", height=300,
+                             xaxis=dict(visible=False), yaxis=dict(visible=False))
+            return ef, ""
+
+        conn = get_connection(dbp)
+        sum_a = {(s["node_a"], s["node_b"]): s for s in get_pair_summary(conn, eid_a)}
+        sum_b = {(s["node_a"], s["node_b"]): s for s in get_pair_summary(conn, eid_b)}
+        conn.close()
+
+        common_pairs = sorted(set(sum_a.keys()) & set(sum_b.keys()))
+        if not common_pairs:
+            ef.update_layout(title="No common pairs between experiments", height=300,
+                             xaxis=dict(visible=False), yaxis=dict(visible=False))
+            return ef, ""
+
+        all_nodes = sorted({n for pair in common_pairs for n in pair})
+        n = len(all_nodes)
+        idx = {nd: i for i, nd in enumerate(all_nodes)}
+        mat = np.full((n, n), np.nan)
+        hov = [[""] * n for _ in range(n)]
+
+        diffs = []
+        for (na, nb) in common_pairs:
+            va = sum_a[(na, nb)][metric]
+            vb = sum_b[(na, nb)][metric]
+            if va is None or vb is None:
+                continue
+            # Diff: B - A (positive = B is higher)
+            d = vb - va
+            diffs.append(d)
+            i, j = idx.get(na), idx.get(nb)
+            if i is None or j is None:
+                continue
+            r, c = (i, j) if i > j else (j, i)
+            mat[r][c] = d
+            pct = (d / abs(va) * 100) if va else 0
+            hov[r][c] = (
+                f"{na} ↔ {nb}<br>"
+                f"A: {va:.3f}  B: {vb:.3f}<br>"
+                f"Δ: {d:+.3f} ({pct:+.1f}%)"
+            )
+
+        fig = go.Figure(data=go.Heatmap(
+            z=mat, x=all_nodes, y=all_nodes, text=hov, hoverinfo="text",
+            colorscale="RdBu", zmid=0,
+            colorbar=dict(title=f"Δ {_PRETTY.get(metric, metric)}"),
+        ))
+        fig.update_layout(
+            title=f"Diff: Exp #{eid_b} − Exp #{eid_a}  ({_PRETTY.get(metric, metric)})",
+            xaxis=dict(title="Node", tickangle=45, dtick=1),
+            yaxis=dict(title="Node", autorange="reversed", dtick=1),
+            height=max(500, 60 * n), width=max(600, 60 * n),
+        )
+
+        # summary stats
+        summary = ""
+        if diffs:
+            arr = np.array(diffs)
+            improved = np.sum(arr < 0) if "latency" in metric else np.sum(arr > 0)
+            degraded = len(arr) - int(improved)
+            summary = html.Div(
+                style=dict(display="flex", gap="12px", flexWrap="wrap"),
+                children=[
+                    html.Div(style=_CARD, children=[
+                        html.Div("Common Pairs", style=dict(fontSize="11px", color="#888")),
+                        html.Div(str(len(diffs)), style=dict(fontSize="18px", fontWeight="700")),
+                    ]),
+                    html.Div(style=_CARD, children=[
+                        html.Div("Improved", style=dict(fontSize="11px", color="#888")),
+                        html.Div(str(int(improved)), style=dict(fontSize="18px", fontWeight="700", color="#27ae60")),
+                    ]),
+                    html.Div(style=_CARD, children=[
+                        html.Div("Degraded", style=dict(fontSize="11px", color="#888")),
+                        html.Div(str(degraded), style=dict(fontSize="18px", fontWeight="700", color="#e74c3c")),
+                    ]),
+                    html.Div(style=_CARD, children=[
+                        html.Div("Mean Δ", style=dict(fontSize="11px", color="#888")),
+                        html.Div(f"{float(np.mean(arr)):+.3f}", style=dict(fontSize="18px", fontWeight="700")),
+                    ]),
+                ],
+            )
+        return fig, summary
+
+    # 12b. Predictive analysis
+    @app.callback(
+        Output("predict-results", "children"),
+        Input("predict-btn", "n_clicks"),
+        State("predict-metric", "value"),
+        State("db-path", "data"),
+        prevent_initial_call=True,
+    )
+    def cb_predict(_, metric, dbp):
+        from .predict import predict_failures
+
+        predictions = predict_failures(db_path=dbp, metric=metric)
+        if not predictions:
+            return html.P("Not enough historical data for predictions (need ≥3 experiments).",
+                          style=dict(color="#888"))
+
+        risk_colors = {"critical": "#e74c3c", "high": "#e67e22", "medium": "#f39c12", "low": "#27ae60"}
+        rows = []
+        for p in predictions:
+            if p.risk_level == "low":
+                continue
+            rows.append(html.Tr([
+                html.Td(html.Span(
+                    p.risk_level.upper(),
+                    style=dict(
+                        color="#fff", background=risk_colors.get(p.risk_level, "#888"),
+                        padding="2px 8px", borderRadius="3px", fontSize="11px", fontWeight="700",
+                    ),
+                )),
+                html.Td(f"{p.node_a} ↔ {p.node_b}"),
+                html.Td(f"{p.current_value:.3f}"),
+                html.Td(f"{p.predicted_value:.3f}"),
+                html.Td(f"{p.slope:+.4f}"),
+                html.Td(f"{p.r_squared:.2f}"),
+            ]))
+
+        if not rows:
+            return html.P("All pairs look healthy — no at-risk pairs detected.",
+                          style=dict(color="#27ae60", fontWeight="600"))
+
+        header = html.Tr([
+            html.Th("Risk"), html.Th("Pair"), html.Th("Current"),
+            html.Th("Predicted"), html.Th("Slope"), html.Th("R²"),
+        ])
+        tbl = html.Table(
+            style=dict(width="100%", borderCollapse="collapse"),
+            children=[header] + rows,
+        )
+
+        # Risk summary counts
+        risk_counts = {}
+        for p in predictions:
+            risk_counts[p.risk_level] = risk_counts.get(p.risk_level, 0) + 1
+
+        summary_cards = []
+        for level in ("critical", "high", "medium", "low"):
+            count = risk_counts.get(level, 0)
+            summary_cards.append(html.Div(style={**_CARD, "border": f"2px solid {risk_colors[level]}"}, children=[
+                html.Div(level.upper(), style=dict(fontSize="11px", color="#888")),
+                html.Div(str(count), style=dict(fontSize="18px", fontWeight="700", color=risk_colors[level])),
+            ]))
+
+        return html.Div([
+            html.Div(style=dict(display="flex", gap="12px", marginBottom="12px"), children=summary_cards),
+            tbl,
+        ])
+
+    # 13. Dark mode toggle
+    _DARK_CSS = """
+    #app-container { background: #1a1a2e !important; color: #e0e0e0 !important; }
+    #app-container h1, #app-container h2, #app-container h3, #app-container h4,
+    #app-container label, #app-container summary { color: #e0e0e0 !important; }
+    #app-container p { color: #aaa !important; }
+    #app-container hr { border-color: #444 !important; }
+    .Select-control, .Select-menu-outer { background: #2a2a3e !important; color: #e0e0e0 !important; }
+    .Select-value-label { color: #e0e0e0 !important; }
+    #app-container input { background: #2a2a3e !important; color: #e0e0e0 !important;
+                           border-color: #555 !important; }
+    .js-plotly-plot .plotly .main-svg { background: #1a1a2e !important; }
+    .js-plotly-plot .plotly .bg { fill: #1a1a2e !important; }
+    """
+
+    @app.callback(
+        Output("dark-css", "children"),
+        Output("dark-mode", "data"),
+        Output("dark-toggle", "children"),
+        Input("dark-toggle", "n_clicks"),
+        State("dark-mode", "data"),
+    )
+    def cb_dark(n, is_dark):
+        new_dark = not is_dark if n else False
+        css = _DARK_CSS if new_dark else ""
+        label = "\u2600 Light Mode" if new_dark else "\U0001f319 Dark Mode"
+        return css, new_dark, label
 
     return app

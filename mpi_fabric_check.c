@@ -10,6 +10,7 @@
 #define DEFAULT_ITERS_LARGE 1000
 #define LARGE_MSG_THRESHOLD (1 << 15)   /* 32 KiB */
 #define MAX_MSG_SIZE (1 << 22)          /* 4 MiB */
+#define MAX_SIZES 64                    /* maximum user-supplied sizes */
 
 typedef struct {
     size_t size;
@@ -184,9 +185,41 @@ int main(int argc, char **argv) {
     }
 
     double link_gbps = 100.0; /* default link rate for uni efficiency */
-    if (argc > 1) {
-        link_gbps = atof(argv[1]);
-        if (link_gbps <= 0.0) link_gbps = 100.0;
+    int custom_iters = 0;    /* 0 = auto-select based on size */
+    int n_sizes = 0;
+    size_t msg_sizes[MAX_SIZES];
+
+    /* Parse arguments: <link_gbps> [--sizes s1,s2,...] [--iters N] */
+    for (int a = 1; a < argc; a++) {
+        if (strcmp(argv[a], "--sizes") == 0 && a + 1 < argc) {
+            a++;
+            char *tok = strtok(argv[a], ",");
+            while (tok && n_sizes < MAX_SIZES) {
+                size_t s = (size_t)atol(tok);
+                if (s > 0 && s <= MAX_MSG_SIZE) {
+                    msg_sizes[n_sizes++] = s;
+                }
+                tok = strtok(NULL, ",");
+            }
+        } else if (strcmp(argv[a], "--iters") == 0 && a + 1 < argc) {
+            a++;
+            custom_iters = atoi(argv[a]);
+            if (custom_iters < 1) custom_iters = 0;
+        } else {
+            double v = atof(argv[a]);
+            if (v > 0.0) link_gbps = v;
+        }
+    }
+
+    /* Default sizes if none specified */
+    if (n_sizes == 0) {
+        size_t defaults[] = {
+            1, 2, 4, 8, 16, 32, 64, 256,
+            1024, 4096, 16384, 65536, 262144,
+            1048576, 4194304
+        };
+        n_sizes = 15;
+        memcpy(msg_sizes, defaults, sizeof(defaults));
     }
 
     char *sendbuf = (char *)malloc(MAX_MSG_SIZE);
@@ -199,13 +232,6 @@ int main(int argc, char **argv) {
     fill_buffer(sendbuf, MAX_MSG_SIZE, rank);
     memset(recvbuf, 0, MAX_MSG_SIZE);
 
-    const int n_sizes = 15;
-    size_t msg_sizes[15] = {
-        1, 2, 4, 8, 16, 32, 64, 256,
-        1024, 4096, 16384, 65536, 262144,
-        1048576, 4194304
-    };
-
     result_t *results = NULL;
     if (rank == 0) {
         results = (result_t *)calloc(n_sizes, sizeof(result_t));
@@ -216,7 +242,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < n_sizes; i++) {
         size_t sz = msg_sizes[i];
-        int iters = iterations_for_size(sz);
+        int iters = custom_iters > 0 ? custom_iters : iterations_for_size(sz);
 
         double lat_us = measure_latency_us(sendbuf, recvbuf, sz, DEFAULT_WARMUP, iters, rank);
         double uni_gbps = measure_uni_gbps(sendbuf, recvbuf, sz, DEFAULT_WARMUP, iters, rank);

@@ -241,3 +241,69 @@ def delete_experiment(conn: sqlite3.Connection, experiment_id: int) -> bool:
     conn.execute("DELETE FROM experiments WHERE id = ?", (experiment_id,))
     conn.commit()
     return True
+
+
+def get_pair_full_results(
+    conn: sqlite3.Connection,
+    experiment_id: int,
+    node_a: str,
+    node_b: str,
+) -> list[list[dict]]:
+    """Return the parsed full_results JSON for each run of a pair."""
+    rows = conn.execute(
+        "SELECT full_results FROM pair_results "
+        "WHERE experiment_id = ? AND node_a = ? AND node_b = ? "
+        "ORDER BY run_number",
+        (experiment_id, node_a, node_b),
+    ).fetchall()
+    results = []
+    for r in rows:
+        raw = r["full_results"]
+        if raw:
+            results.append(json.loads(raw))
+    return results
+
+
+def prune_experiments(
+    conn: sqlite3.Connection,
+    keep_days: int | None = None,
+    keep_last: int | None = None,
+) -> int:
+    """Delete old experiments based on retention policy.
+
+    Args:
+        keep_days: Delete experiments older than this many days.
+        keep_last: Always keep at least this many most-recent experiments.
+
+    Returns:
+        Number of experiments deleted.
+    """
+    all_exps = conn.execute("SELECT id, timestamp FROM experiments ORDER BY timestamp DESC").fetchall()
+    if not all_exps:
+        return 0
+
+    to_delete = set()
+
+    if keep_days is not None:
+        from datetime import timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+        cutoff_str = cutoff.isoformat()
+        for e in all_exps:
+            if e["timestamp"] < cutoff_str:
+                to_delete.add(e["id"])
+
+    if keep_last is not None and keep_last > 0:
+        # protect the N most recent from deletion
+        protected = {e["id"] for e in all_exps[:keep_last]}
+        to_delete -= protected
+
+    deleted = 0
+    for eid in to_delete:
+        conn.execute("DELETE FROM pair_summary WHERE experiment_id = ?", (eid,))
+        conn.execute("DELETE FROM pair_results WHERE experiment_id = ?", (eid,))
+        conn.execute("DELETE FROM experiments WHERE id = ?", (eid,))
+        deleted += 1
+
+    if deleted:
+        conn.commit()
+    return deleted

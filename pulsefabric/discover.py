@@ -4,6 +4,7 @@ import math
 import random
 import re
 import subprocess
+from collections import defaultdict
 
 
 def expand_hostlist(hostlist: str) -> list[str]:
@@ -81,6 +82,46 @@ def sample_nodes(
     rng = random.Random(seed)
     sampled = rng.sample(sorted(nodes), k)
     return sorted(sampled)
+
+
+def stratified_sample(
+    nodes: list[str],
+    topo: dict[str, str],
+    percent: float = 100.0,
+    seed: int | None = None,
+) -> list[str]:
+    """Sample nodes proportionally across racks.
+
+    Each rack contributes ceil(rack_size * percent / 100) nodes,
+    guaranteeing both intra-rack and inter-rack coverage.
+    Always returns at least 2 nodes.
+    """
+    if percent >= 100.0:
+        return sorted(nodes)
+    if percent <= 0.0:
+        raise ValueError("--sample must be between 1 and 100")
+
+    rng = random.Random(seed)
+
+    # group nodes by rack
+    racks: dict[str, list[str]] = defaultdict(list)
+    for nd in sorted(nodes):
+        rack = topo.get(nd, "unknown")
+        racks[rack].append(nd)
+
+    sampled: list[str] = []
+    for rack_nodes in racks.values():
+        k = max(1, math.ceil(len(rack_nodes) * percent / 100.0))
+        k = min(k, len(rack_nodes))
+        sampled.extend(rng.sample(rack_nodes, k))
+
+    # ensure minimum 2 nodes
+    if len(sampled) < 2 and len(nodes) >= 2:
+        remaining = [n for n in nodes if n not in sampled]
+        needed = 2 - len(sampled)
+        sampled.extend(rng.sample(remaining, min(needed, len(remaining))))
+
+    return sorted(set(sampled))
 
 
 def expand_nodelist_string(nodelist_str: str) -> list[str]:
