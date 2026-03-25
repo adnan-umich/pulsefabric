@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -75,6 +76,10 @@ def _run_single_pair(
         }
 
 
+class ExperimentCancelled(Exception):
+    """Raised when an experiment is stopped by the user."""
+
+
 def run_experiment(
     nodes: list[str],
     partition: str,
@@ -85,8 +90,14 @@ def run_experiment(
     db_path: str | None = None,
     timeout: int = 300,
     progress_callback=None,
+    cancel_event: threading.Event | None = None,
 ) -> int:
-    """Run a full experiment: all pairs × repeats, store results, return experiment_id."""
+    """Run a full experiment: all pairs × repeats, store results, return experiment_id.
+
+    If *cancel_event* is set during execution the current round finishes and
+    the experiment stops early.  Partial results already stored are kept and
+    summarised.
+    """
     binary = binary or str(_DEFAULT_BINARY)
     if not os.path.isfile(binary):
         raise FileNotFoundError(f"Benchmark binary not found: {binary}")
@@ -101,9 +112,14 @@ def run_experiment(
     total_runs = total_pairs * repeats
     completed = 0
     failures = 0
+    cancelled = False
 
     for round_idx, round_pairs in enumerate(rounds):
         for repeat in range(1, repeats + 1):
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+                break
+
             # Run all pairs in this round in parallel (they are non-overlapping)
             with ProcessPoolExecutor(max_workers=min(max_parallel, len(round_pairs))) as executor:
                 futures = {}
@@ -141,8 +157,14 @@ def run_experiment(
                     if progress_callback:
                         progress_callback(completed, total_runs, node_a, node_b, repeat, result["ok"])
 
-    # Compute summaries
+        if cancelled:
+            break
+
+    # Compute summaries for whatever results were collected
     compute_and_store_summary(conn, experiment_id)
     conn.close()
+
+    if cancelled:
+        raise ExperimentCancelled(experiment_id)
 
     return experiment_id

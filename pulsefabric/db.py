@@ -229,3 +229,15 @@ def get_nodes_for_experiment(conn: sqlite3.Connection, experiment_id: int) -> li
         (experiment_id, experiment_id),
     ).fetchall()
     return [r["node"] for r in rows]
+
+
+def delete_experiment(conn: sqlite3.Connection, experiment_id: int) -> bool:
+    """Delete an experiment and all its related data. Returns True if the experiment existed."""
+    row = conn.execute("SELECT id FROM experiments WHERE id = ?", (experiment_id,)).fetchone()
+    if not row:
+        return False
+    conn.execute("DELETE FROM pair_summary WHERE experiment_id = ?", (experiment_id,))
+    conn.execute("DELETE FROM pair_results WHERE experiment_id = ?", (experiment_id,))
+    conn.execute("DELETE FROM experiments WHERE id = ?", (experiment_id,))
+    conn.commit()
+    return True

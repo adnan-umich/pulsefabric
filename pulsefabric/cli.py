@@ -5,7 +5,7 @@ import time
 
 import click
 
-from .db import get_connection, get_experiments, init_db
+from .db import delete_experiment, get_connection, get_experiments, init_db
 from .discover import discover_nodes, sample_nodes
 from .runner import run_experiment
 
@@ -124,6 +124,22 @@ def history(db_path, partition):
             f"{exp['id']:>4}  {exp['timestamp']:<26}  {exp['partition']:<12}  "
             f"{exp['num_nodes']:>5}  {exp['repeats']:>7}  {exp['link_gbps']:>10.0f}"
         )
+
+
+@cli.command()
+@click.argument("experiment_id", type=int)
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+@click.confirmation_option(prompt="Delete this experiment and all its data?")
+def delete(experiment_id, db_path):
+    """Delete an experiment and all its results."""
+    conn = get_connection(db_path)
+    init_db(conn)
+    if delete_experiment(conn, experiment_id):
+        click.echo(f"Experiment #{experiment_id} deleted.")
+    else:
+        click.echo(f"Experiment #{experiment_id} not found.", err=True)
+        sys.exit(1)
+    conn.close()
 
 
 def main():

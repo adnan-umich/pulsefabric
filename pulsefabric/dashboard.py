@@ -7,6 +7,7 @@ import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, callback_context, dcc, html, no_update
 
 from .db import (
+    delete_experiment,
     get_connection,
     get_experiment_by_id,
     get_experiments,
@@ -23,16 +24,18 @@ from .db import (
 
 _lock = threading.Lock()
 _job = dict(status="idle", progress=0, total=0, msg="", exp_id=None, error=None)
+_cancel_event = threading.Event()
 
 
 def _reset():
+    _cancel_event.clear()
     with _lock:
         _job.update(status="idle", progress=0, total=0, msg="", exp_id=None, error=None)
 
 
 def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed, db_path):
     from .discover import discover_nodes, sample_nodes
-    from .runner import run_experiment
+    from .runner import ExperimentCancelled, run_experiment
 
     try:
         with _lock:
@@ -66,13 +69,20 @@ def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, se
         eid = run_experiment(
             nodes=nodes, partition=partition, repeats=repeats, link_gbps=link_gbps,
             max_parallel=max_parallel, db_path=db_path, timeout=timeout,
-            progress_callback=_cb,
+            progress_callback=_cb, cancel_event=_cancel_event,
         )
 
         with _lock:
             _job.update(
                 status="complete", exp_id=eid,
                 msg=f"Experiment #{eid} complete  ({n} nodes, {npairs} pairs)",
+            )
+    except ExperimentCancelled as exc:
+        eid = exc.args[0] if exc.args else None
+        with _lock:
+            _job.update(
+                status="stopped", exp_id=eid,
+                msg=f"Experiment #{eid} stopped by user (partial results saved)",
             )
     except Exception as exc:
         with _lock:
@@ -147,11 +157,66 @@ def create_app(db_path: str) -> Dash:
     app = Dash(__name__, title="PulseFabric", suppress_callback_exceptions=True)
 
     # ─────────────────── layout ───────────────────
+    # decorative banner — heatmap-style grid with bell-curve intensity profiles
+    _BCOLS, _BROWS = 60, 5
+    _xs = np.linspace(0, 30, _BCOLS)
+    _ys = np.linspace(0, 1, _BROWS)
+
+    def _bell2d(mu, sigma, amp):
+        return amp * np.exp(-0.5 * ((_xs - mu) / sigma) ** 2)
+
+    _layers = [
+        (3,  4.5, 0.9,  np.array([241, 196, 15])),   # gold
+        (9,  3.0, 1.0,  np.array([230, 126, 34])),   # orange
+        (14, 3.5, 1.0,  np.array([231, 76,  60])),   # red
+        (15, 4.0, 0.8,  np.array([142, 68, 173])),   # purple
+        (19, 4.5, 0.9,  np.array([44,  62,  80])),   # dark
+        (20, 3.8, 0.7,  np.array([52, 152, 219])),   # blue
+        (19, 3.0, 0.9,  np.array([192, 57,  43])),   # crimson
+        (22, 4.5, 1.0,  np.array([39, 174,  96])),   # green
+        (25, 5.0, 0.7,  np.array([127, 140, 141])),  # grey
+    ]
+
+    # composite: blend layers via additive alpha on white background
+    _grid_rgb = np.ones((_BROWS, _BCOLS, 3))  # start white
+    for mu, sigma, amp, rgb in _layers:
+        profile = _bell2d(mu, sigma, amp)
+        for ri in range(_BROWS):
+            # vertical falloff: stronger in middle rows
+            vy = 1.0 - 0.6 * abs(ri - (_BROWS - 1) / 2) / ((_BROWS - 1) / 2)
+            alpha = np.clip(profile * vy, 0, 1)
+            c = rgb / 255.0
+            for ci in range(_BCOLS):
+                a = alpha[ci]
+                _grid_rgb[ri, ci] = _grid_rgb[ri, ci] * (1 - a) + c * a
+
+    _grid_rgb = np.clip(_grid_rgb * 255, 0, 255).astype(np.uint8)
+    _banner_cells = []
+    for ri in range(_BROWS):
+        for ci in range(_BCOLS):
+            r, g, b = int(_grid_rgb[ri, ci, 0]), int(_grid_rgb[ri, ci, 1]), int(_grid_rgb[ri, ci, 2])
+            _banner_cells.append(
+                html.Div(style=dict(
+                    backgroundColor=f"rgb({r},{g},{b})",
+                    borderRadius="2px",
+                ))
+            )
+
     app.layout = html.Div(
-        style=dict(fontFamily="Segoe UI, Roboto, sans-serif", margin="20px 40px", maxWidth="1400px"),
+        style=dict(fontFamily="Segoe UI, Roboto, sans-serif", margin="0 40px 20px", maxWidth="1400px"),
         children=[
+            # decorative heatmap banner
+            html.Div(
+                style=dict(
+                    display="grid",
+                    gridTemplateColumns=f"repeat({_BCOLS}, 1fr)",
+                    gridTemplateRows=f"repeat({_BROWS}, 14px)",
+                    gap="2px", padding="20px 0 10px",
+                ),
+                children=_banner_cells,
+            ),
             # header
-            html.H1("PulseFabric \u2014 Fabric Health Dashboard", style=dict(marginBottom="4px")),
+            html.H1("PulseFabric \u2014 Fabric Health", style=dict(marginBottom="4px")),
             html.P(
                 "Explore node-to-node fabric performance.  Click any heatmap cell for run-level details.",
                 style=dict(color="#666", marginTop=0),
@@ -186,7 +251,15 @@ def create_app(db_path: str) -> Dash:
                         "\u21bb Re-run", id="rerun-btn", n_clicks=0,
                         style={**_BTN, "backgroundColor": "#8e44ad", "height": "36px"},
                     ),
+                    html.Button(
+                        "\U0001f5d1 Delete", id="delete-btn", n_clicks=0,
+                        style={**_BTN, "backgroundColor": "#e74c3c", "height": "36px"},
+                    ),
                 ],
+            ),
+            dcc.ConfirmDialog(
+                id="delete-confirm",
+                message="Are you sure you want to delete this experiment? This cannot be undone.",
             ),
             html.Br(),
 
@@ -265,10 +338,17 @@ def create_app(db_path: str) -> Dash:
                 style=dict(display="none"),
                 children=[
                     html.Div(
-                        style=dict(display="flex", justifyContent="space-between", marginBottom="8px"),
+                        style=dict(display="flex", justifyContent="space-between", alignItems="center", marginBottom="8px"),
                         children=[
                             html.Strong(id="job-lbl", children="Initialising\u2026"),
-                            html.Span(id="job-pct", children="0 %"),
+                            html.Div(style=dict(display="flex", gap="10px", alignItems="center"), children=[
+                                html.Span(id="job-pct", children="0 %"),
+                                html.Button(
+                                    "\u25a0 Stop", id="stop-btn", n_clicks=0,
+                                    style={**_BTN, "backgroundColor": "#e74c3c", "height": "30px",
+                                           "fontSize": "12px", "padding": "4px 14px"},
+                                ),
+                            ]),
                         ],
                     ),
                     html.Div(
@@ -406,12 +486,14 @@ def create_app(db_path: str) -> Dash:
                 continue
             v = s[metric]
             sd = s.get(std_k, 0) or 0
-            mat[i][j] = mat[j][i] = v
+            # lower triangle only: ensure row > col
+            r, c = (i, j) if i > j else (j, i)
+            mat[r][c] = v
             lbl = (
                 f"{s['node_a']} \u2194 {s['node_b']}<br>"
                 f"{_PRETTY[metric]}: {v:.3f} \u00b1 {sd:.3f}"
             )
-            hov[i][j] = hov[j][i] = lbl
+            hov[r][c] = lbl
             vals.append(v)
             pair_lbl = f"{s['node_a']} \u2194 {s['node_b']}"
             if wval is None:
@@ -803,6 +885,15 @@ def create_app(db_path: str) -> Dash:
                 (prev or 0) + 1,
             )
 
+        if s["status"] == "stopped":
+            bar.update(background="#f39c12")
+            return (
+                "\u23f9 Stopped", f"{pct:.0f} %",
+                bar, s["msg"], True,
+                {**base, "display": "block", "background": "#fef5e7", "border": "1px solid #f9cf58"},
+                (prev or 0) + 1,
+            )
+
         # error
         bar.update(background="#e74c3c", width="100%")
         return (
@@ -811,5 +902,62 @@ def create_app(db_path: str) -> Dash:
             {**base, "display": "block", "background": "#fdedec", "border": "1px solid #f5b7b1"},
             no_update,
         )
+
+    # 8. Stop running job
+    @app.callback(
+        Output("job-lbl", "children", allow_duplicate=True),
+        Input("stop-btn", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def cb_stop(_):
+        with _lock:
+            if _job["status"] not in ("discovering", "running"):
+                return no_update
+        _cancel_event.set()
+        with _lock:
+            _job["msg"] = "Stopping after current round…"
+        return "\u23f3 Stopping\u2026"
+
+    # 9. Delete experiment — trigger confirm dialog
+    @app.callback(
+        Output("delete-confirm", "displayed"),
+        Input("delete-btn", "n_clicks"),
+        State("exp-dd", "value"),
+        prevent_initial_call=True,
+    )
+    def cb_delete_ask(_, eid):
+        if eid is None:
+            return False
+        return True
+
+    # 10. Delete experiment — confirmed
+    @app.callback(
+        Output("exp-dd", "options", allow_duplicate=True),
+        Output("exp-dd", "value", allow_duplicate=True),
+        Input("delete-confirm", "submit_n_clicks"),
+        State("exp-dd", "value"),
+        State("db-path", "data"),
+        prevent_initial_call=True,
+    )
+    def cb_delete_confirmed(_, eid, dbp):
+        if eid is None:
+            return no_update, no_update
+        conn = get_connection(dbp)
+        delete_experiment(conn, eid)
+        exps = get_experiments(conn)
+        conn.close()
+        opts = [
+            dict(
+                label=(
+                    f"#{e['id']}  {e['partition']}  "
+                    f"{e['timestamp'][:19]}  "
+                    f"({e['num_nodes']}n \u00d7{e['repeats']}r)"
+                ),
+                value=e["id"],
+            )
+            for e in exps
+        ]
+        val = opts[0]["value"] if opts else None
+        return opts, val
 
     return app
