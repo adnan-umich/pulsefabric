@@ -16,9 +16,16 @@ from typing import Any
 
 logger = logging.getLogger("pulsefabric.osu")
 
-DEFAULT_OSU_DIR = Path(
+# Bundled OSU binaries ship inside the pulsefabric package itself.
+_BUNDLED_OSU_DIR = Path(__file__).resolve().parent / "osu_benchmarks"
+
+_EXTERNAL_OSU_DIR = Path(
     "/nfs/turbo/arcts-sw-ops/buildtest/benchmarks/osu"
     "/libexec/osu-micro-benchmarks/mpi/pt2pt"
+)
+
+DEFAULT_OSU_DIR = (
+    _BUNDLED_OSU_DIR if _BUNDLED_OSU_DIR.is_dir() else _EXTERNAL_OSU_DIR
 )
 
 MIDPOINT_SIZE = 256  # bytes — representative metric stored in summary

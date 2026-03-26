@@ -19,3 +19,6 @@ pulsefabric = "pulsefabric.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["pulsefabric*"]
+
+[tool.setuptools.package-data]
+pulsefabric = ["osu_benchmarks/*"]
