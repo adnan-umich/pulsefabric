@@ -673,12 +673,16 @@ def create_app(db_path: str) -> Dash:
             )
         else:
             # ── heatmap view ──
+            if "latency" in metric:
+                _zmin, _zmax = 0, 10
+            else:
+                _zmin, _zmax = 0, 20
             fig = go.Figure(data=go.Heatmap(
                 z=mat, x=nodes, y=nodes, text=hov, hoverinfo="text",
                 colorscale="RdYlGn", reversescale=("latency" in metric),
                 colorbar=dict(title=_PRETTY.get(metric, metric)),
-                zmin=np.nanmin(mat) if not np.all(np.isnan(mat)) else 0,
-                zmax=np.nanmax(mat) if not np.all(np.isnan(mat)) else 1,
+                zmin=_zmin,
+                zmax=_zmax,
             ))
             # topology rack annotations
             topo = get_topology()
