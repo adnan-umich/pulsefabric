@@ -264,6 +264,84 @@ def predict(metric, steps, link_rate, db_path):
     click.echo(format_predictions_text(predictions))
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Terminal dashboard (no web server)
+# ═══════════════════════════════════════════════════════════════════════
+
+@cli.group()
+def report():
+    """Terminal-based dashboard — no web server required."""
+
+
+@report.command("summary")
+@click.argument("experiment_id", type=int)
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+@click.option("--link-rate", "-l", default=None, type=float, help="Override link speed (Gb/s)")
+def report_summary(experiment_id, db_path, link_rate):
+    """Show health score and statistics for an experiment."""
+    from .cli_dashboard import show_summary
+    show_summary(db_path, experiment_id, link_rate)
+
+
+@report.command("heatmap")
+@click.argument("experiment_id", type=int)
+@click.option("--metric", default="avg_latency", show_default=True,
+              type=click.Choice(["avg_latency", "avg_uni", "avg_bidi"]),
+              help="Metric to display")
+@click.option("--max-nodes", default=30, show_default=True, help="Max nodes to show (truncates)")
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+def report_heatmap(experiment_id, metric, max_nodes, db_path):
+    """Render a colour-coded heatmap of pair metrics in the terminal."""
+    from .cli_dashboard import show_heatmap
+    show_heatmap(db_path, experiment_id, metric, max_nodes)
+
+
+@report.command("worst")
+@click.argument("experiment_id", type=int)
+@click.option("--metric", default="avg_latency", show_default=True,
+              type=click.Choice(["avg_latency", "avg_uni", "avg_bidi"]),
+              help="Metric to rank by")
+@click.option("-n", "--top", "top_n", default=20, show_default=True, help="Number of pairs")
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+def report_worst(experiment_id, metric, top_n, db_path):
+    """Show the worst-performing node pairs."""
+    from .cli_dashboard import show_pairs
+    show_pairs(db_path, experiment_id, metric, top_n, worst=True)
+
+
+@report.command("best")
+@click.argument("experiment_id", type=int)
+@click.option("--metric", default="avg_latency", show_default=True,
+              type=click.Choice(["avg_latency", "avg_uni", "avg_bidi"]),
+              help="Metric to rank by")
+@click.option("-n", "--top", "top_n", default=20, show_default=True, help="Number of pairs")
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+def report_best(experiment_id, metric, top_n, db_path):
+    """Show the best-performing node pairs."""
+    from .cli_dashboard import show_pairs
+    show_pairs(db_path, experiment_id, metric, top_n, worst=False)
+
+
+@report.command("pair")
+@click.argument("experiment_id", type=int)
+@click.argument("node_a")
+@click.argument("node_b")
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+def report_pair(experiment_id, node_a, node_b, db_path):
+    """Drill down into run-level detail for a specific node pair."""
+    from .cli_dashboard import show_pair_detail
+    show_pair_detail(db_path, experiment_id, node_a, node_b)
+
+
+@report.command("list")
+@click.option("--partition", "-p", default=None, help="Filter by partition")
+@click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
+def report_list(partition, db_path):
+    """List all experiments with health scores."""
+    from .cli_dashboard import list_experiments_table
+    list_experiments_table(db_path, partition)
+
+
 def main():
     cli()
 
