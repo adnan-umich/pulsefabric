@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 import random
 import re
-import subprocess
 from collections import defaultdict
+
+from .console import run_command
 
 
 def expand_hostlist(hostlist: str) -> list[str]:
@@ -29,15 +30,14 @@ def expand_hostlist(hostlist: str) -> list[str]:
     return nodes
 
 
-def discover_nodes(partition: str) -> list[str]:
+def discover_nodes(partition: str, console=None) -> list[str]:
     """Query sinfo and return sorted list of usable nodes in the partition.
 
     A node is usable if its state contains 'idle' or 'mix' (not down/drain/alloc).
     """
-    result = subprocess.run(
+    result = run_command(
         ["sinfo", "-p", partition, "-h", "-N", "-o", "%N %t"],
-        capture_output=True,
-        text=True,
+        console=console, source="discovery",
         timeout=30,
     )
     if result.returncode != 0:

@@ -13,6 +13,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from . import parser as pf_parser
+from .console import run_command
 from .db import (
     compute_and_store_summary,
     create_experiment,
@@ -42,6 +43,7 @@ def _run_single_pair(
     max_retries: int = 3,
     backoff_base: float = 2.0,
     engine: str = "mpi_fabric_check",
+    console=None, repeat=1,
 ) -> dict:
     """Execute one benchmark run between two nodes with retry logic.
 
@@ -51,7 +53,7 @@ def _run_single_pair(
     if engine == "osu":
         return run_osu_pair(
             node_a, node_b, link_gbps, binary, timeout,
-            max_retries=max_retries, backoff_base=backoff_base,
+            max_retries=max_retries, backoff_base=backoff_base, console=console, repeat=repeat,
         )
 
     cmd = [
@@ -68,12 +70,8 @@ def _run_single_pair(
     last_error = ""
     for attempt in range(1, max_retries + 1):
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            result = run_command(cmd, timeout, console,
+                                 f"{node_a} ↔ {node_b} · run {repeat} · try {attempt}")
             if result.returncode != 0:
                 last_error = f"mpirun returned {result.returncode}: {result.stderr[:500]}"
                 if attempt < max_retries:
@@ -132,6 +130,7 @@ def run_experiment(
     msg_sizes: list[int] | None = None,
     engine: str = "mpi_fabric_check",
     job_id: int | None = None,
+    console=None,
 ) -> int:
     """Run a full experiment: all pairs × repeats, store results, return experiment_id.
 
@@ -181,6 +180,7 @@ def run_experiment(
                         fut = executor.submit(
                             _run_single_pair, node_a, node_b, link_gbps,
                             binary, timeout, extra_args, engine=engine,
+                            console=console, repeat=repeat,
                         )
                         futures[fut] = (node_a, node_b)
 

@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .console import run_command
+
 logger = logging.getLogger("pulsefabric.osu")
 
 # Bundled OSU binaries ship inside the pulsefabric package itself.
@@ -66,6 +68,7 @@ def _run_osu_bench(
     msg_range: str | None = None,
     max_retries: int = 3,
     backoff_base: float = 2.0,
+    console=None, repeat=1,
 ) -> dict:
     """Run one OSU benchmark binary between two nodes.
 
@@ -85,8 +88,9 @@ def _run_osu_bench(
     last_error = ""
     for attempt in range(1, max_retries + 1):
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout,
+            result = run_command(
+                cmd, timeout, console,
+                f"{node_a} ↔ {node_b} · run {repeat} · {benchmark} · try {attempt}",
             )
             if result.returncode != 0:
                 last_error = (
@@ -134,6 +138,7 @@ def run_osu_pair(
     timeout: int,
     max_retries: int = 3,
     backoff_base: float = 2.0,
+    console=None, repeat=1,
 ) -> dict:
     """Run all three OSU pt2pt benchmarks and merge into unified result dict.
 
@@ -158,7 +163,7 @@ def run_osu_pair(
     # Run all three benchmarks sequentially (they must not collide on the same nodes)
     lat_result = _run_osu_bench(
         "osu_latency", node_a, node_b, osu_dir, timeout,
-        max_retries=max_retries, backoff_base=backoff_base,
+        max_retries=max_retries, backoff_base=backoff_base, console=console, repeat=repeat,
     )
     if not lat_result["ok"]:
         return {**base, "ok": False, "error": f"osu_latency: {lat_result['error']}",
@@ -166,7 +171,7 @@ def run_osu_pair(
 
     bw_result = _run_osu_bench(
         "osu_bw", node_a, node_b, osu_dir, timeout,
-        max_retries=max_retries, backoff_base=backoff_base,
+        max_retries=max_retries, backoff_base=backoff_base, console=console, repeat=repeat,
     )
     if not bw_result["ok"]:
         return {**base, "ok": False, "error": f"osu_bw: {bw_result['error']}",
@@ -174,7 +179,7 @@ def run_osu_pair(
 
     bibw_result = _run_osu_bench(
         "osu_bibw", node_a, node_b, osu_dir, timeout,
-        max_retries=max_retries, backoff_base=backoff_base,
+        max_retries=max_retries, backoff_base=backoff_base, console=console, repeat=repeat,
     )
     if not bibw_result["ok"]:
         return {**base, "ok": False, "error": f"osu_bibw: {bibw_result['error']}",

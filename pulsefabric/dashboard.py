@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from .comparison import compare, HISTORY
+from .console import tail
 
 import numpy as np
 import plotly.graph_objects as go
@@ -309,6 +310,21 @@ def create_app(db_path: str) -> Dash:
             ),
 
             html.Div(id="submission", role="status", style=dict(marginBottom="10px")),
+            dcc.Interval(id="console-tick", interval=800, disabled=True),
+            dcc.Store(id="console-state"),
+            dcc.Store(id="console-scroll"),
+            dcc.Store(id="console-cursor"),
+            html.Details(id="run-console", style={"display": "none"}, children=[
+                html.Summary(id="console-title", style=dict(
+                    cursor="pointer", padding="9px 12px", fontSize="13px",
+                    fontWeight=600, background="#192a40", color="#e6edf6")),
+                html.Div("stdin · closed  /  read-only     •     UTC", style=dict(
+                    padding="5px 12px", color="#a2b5cb", fontSize="11px")),
+                html.Div(id="console-body", role="log", style=dict(
+                    maxHeight="min(240px, 36vh)", overflowY="auto", padding="0 12px 8px",
+                    fontFamily="ui-monospace, Menlo, Consolas, monospace", fontSize="11px",
+                    lineHeight="1.5", whiteSpace="pre-wrap", overflowWrap="anywhere")),
+            ]),
             html.Details([html.Summary("Recent jobs"), html.Div(id="job-history")],
                          style=dict(marginBottom="12px", overflowX="auto")),
             dcc.Store(id="active-job"),
@@ -1024,6 +1040,67 @@ def create_app(db_path: str) -> Dash:
         done = job["id"] if not active and prev != job["id"] else no_update
         return (label, f"{pct:.0f} %", bar, msg or "Discovering nodes…", panel, done,
                 job["id"] if active else None, not active or stopping, active, active, not active)
+
+    @app.callback(Output("run-console", "style"), Output("run-console", "open"),
+                  Output("console-title", "children"), Output("console-tick", "disabled"),
+                  Output("console-state", "data"), Input("active-job", "data"),
+                  Input("job-done", "data"), State("console-state", "data"))
+    def console_state(active, done, previous):
+        job_id = active or done
+        if not job_id:
+            return dict(display="none"), False, "", True, None
+        state = dict(job=job_id, live=bool(active))
+        if previous == state:
+            return (no_update,) * 5
+        style = dict(background="#0d1726", color="#e6edf6", borderRadius="10px",
+                     overflow="hidden", border="1px solid #31455f", marginBottom="12px")
+        if active:
+            style.update(position="fixed", right="12px", top="12px", zIndex=1100,
+                         width="min(390px, calc(100vw - 24px))", boxShadow="0 6px 24px #0004")
+        label = "● Live console" if active else "Last console"
+        return style, bool(active), f"{label}  ·  Job #{job_id}", not active, state
+
+    @app.callback(Output("console-body", "children"), Output("console-cursor", "data"),
+                  Input("console-tick", "n_intervals"), Input("console-state", "data"),
+                  State("console-cursor", "data"))
+    def console_lines(_, state, cursor):
+        if not state:
+            return [], None
+        events = tail(db_path, state["job"])
+        latest = [state["job"], events[-1][0] if events else 0, state["live"]]
+        if latest == cursor:
+            return no_update, no_update
+        if not events:
+            return ("Waiting for output…" if state["live"] else "No recorded output."), latest
+        colors = dict(stdout="#b2f3ce", stderr="#ffada4", error="#ffada4",
+                      cmd="#8bcaff", status="#f8d287")
+        return [html.Div([
+            html.Div(f"{stamp}  {source}", style=dict(color="#93a9c3", fontSize="10px")),
+            html.Span(f"{stream}  ", style=dict(fontWeight=700)),
+            body.rstrip("\n"),
+        ], style=dict(color=colors.get(stream, "#e6edf6"), marginTop="7px"))
+            for _, stamp, source, stream, body in events], latest
+
+    app.clientside_callback(
+        """function(children) {
+            const panel = document.getElementById('console-body');
+            if (!panel) return window.dash_clientside.no_update;
+            if (!panel.dataset.follow) {
+                panel.dataset.follow = 'yes';
+                panel.addEventListener('scroll', () => {
+                    const gap = panel.scrollHeight - panel.clientHeight - panel.scrollTop;
+                    panel.dataset.follow = gap < 36 ? 'yes' : 'no';
+                });
+                panel.closest('details').addEventListener('toggle', () => {
+                    if (panel.dataset.follow === 'yes') panel.scrollTop = panel.scrollHeight;
+                });
+            }
+            if (panel.dataset.follow === 'yes') {
+                requestAnimationFrame(() => { panel.scrollTop = panel.scrollHeight; });
+            }
+            return window.dash_clientside.no_update;
+        }""",
+        Output("console-scroll", "data"), Input("console-body", "children"))
 
     @app.callback(Output("confirm-stop", "displayed"), Output("confirm-stop", "message"),
                   Output("stop-target", "data"), Input("stop-btn", "n_clicks"),
