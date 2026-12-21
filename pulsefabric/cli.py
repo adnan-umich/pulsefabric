@@ -178,27 +178,29 @@ def delete(experiment_id, db_path):
 @click.option("--db", "db_path", default="data/pulsefabric.db", show_default=True, help="SQLite database path")
 @click.option("--timeout", default=300, show_default=True, help="Timeout per pair run (seconds)")
 @click.option("--link-rate", "-l", default=100.0, show_default=True, help="Link speed in Gb/s")
-@click.option("--engine", default="mpi_fabric_check", show_default=True,
-              type=click.Choice(["mpi_fabric_check", "osu"]),
-              help="Benchmark engine")
+@click.option("--engine", default=None, type=click.Choice(["mpi_fabric_check", "osu"]),
+              help="Defaults to the original experiment's engine and must match it.")
 def retest(experiment_id, worst_pct, extra_repeats, metric, parallel, binary, db_path, timeout, link_rate, engine):
     """Re-test the worst-performing pairs from an experiment."""
     click.echo(f"Adaptive re-test for experiment #{experiment_id} (worst {worst_pct}%, {extra_repeats} extra repeats)")
 
     t0 = time.time()
-    eid = adaptive_retest(
-        experiment_id=experiment_id,
-        worst_pct=worst_pct,
-        extra_repeats=extra_repeats,
-        metric=metric,
-        max_parallel=parallel,
-        binary=binary,
-        db_path=db_path,
-        timeout=timeout,
-        link_gbps=link_rate,
-        progress_callback=_progress,
-        engine=engine,
-    )
+    try:
+        eid = adaptive_retest(
+            experiment_id=experiment_id,
+            worst_pct=worst_pct,
+            extra_repeats=extra_repeats,
+            metric=metric,
+            max_parallel=parallel,
+            binary=binary,
+            db_path=db_path,
+            timeout=timeout,
+            link_gbps=link_rate,
+            progress_callback=_progress,
+            engine=engine,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     elapsed = time.time() - t0
     click.echo(f"\n\nRe-test complete for experiment #{eid} in {elapsed:.0f}s")
 

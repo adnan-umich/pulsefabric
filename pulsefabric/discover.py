@@ -1,5 +1,7 @@
 """Discover nodes in a Slurm partition via sinfo."""
 
+from __future__ import annotations
+
 import math
 import random
 import re

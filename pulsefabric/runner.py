@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -130,6 +131,7 @@ def run_experiment(
     cancel_event: threading.Event | None = None,
     msg_sizes: list[int] | None = None,
     engine: str = "mpi_fabric_check",
+    job_id: int | None = None,
 ) -> int:
     """Run a full experiment: all pairs × repeats, store results, return experiment_id.
 
@@ -153,68 +155,66 @@ def run_experiment(
     if msg_sizes:
         extra_args += ["--sizes", ",".join(str(s) for s in msg_sizes)]
 
-    conn = get_connection(db_path)
-    init_db(conn)
+    if len(nodes) < 2 or repeats < 1 or max_parallel < 1:
+        raise ValueError("Need two or more nodes, positive repeats and positive parallelism.")
+    with closing(get_connection(db_path)) as conn:
+        init_db(conn)
 
-    experiment_id = create_experiment(conn, partition, link_gbps, len(nodes), repeats, engine=engine)
+        experiment_id = create_experiment(conn, partition, link_gbps, len(nodes), repeats, engine=engine, job_id=job_id)
 
-    rounds = schedule_rounds(nodes)
-    total_pairs = sum(len(r) for r in rounds)
-    total_runs = total_pairs * repeats
-    completed = 0
-    failures = 0
-    cancelled = False
+        rounds = schedule_rounds(nodes)
+        total_pairs = sum(len(r) for r in rounds)
+        total_runs = total_pairs * repeats
+        completed = 0
+        failures = 0
+        cancelled = False
 
-    for round_idx, round_pairs in enumerate(rounds):
-        for repeat in range(1, repeats + 1):
-            if cancel_event and cancel_event.is_set():
-                cancelled = True
-                break
+        with ProcessPoolExecutor(max_workers=min(max_parallel, len(nodes) // 2)) as executor:
+            for round_pairs in rounds:
+                for repeat in range(1, repeats + 1):
+                    if cancel_event and cancel_event.is_set():
+                        cancelled = True
+                        break
 
-            # Run all pairs in this round in parallel (they are non-overlapping)
-            with ProcessPoolExecutor(max_workers=min(max_parallel, len(round_pairs))) as executor:
-                futures = {}
-                for node_a, node_b in round_pairs:
-                    fut = executor.submit(
-                        _run_single_pair, node_a, node_b, link_gbps,
-                        binary, timeout, extra_args, engine=engine,
-                    )
-                    futures[fut] = (node_a, node_b)
-
-                for fut in as_completed(futures):
-                    node_a, node_b = futures[fut]
-                    result = fut.result()
-                    completed += 1
-
-                    if result["ok"]:
-                        mid = result["parsed"]["midpoint"]
-                        insert_pair_result(
-                            conn,
-                            experiment_id,
-                            node_a,
-                            node_b,
-                            repeat,
-                            mid["latency_us"],
-                            mid["uni_gbps"],
-                            mid["bidi_gbps"],
-                            result["parsed"]["all_sizes"],
+                    futures = {}
+                    for node_a, node_b in round_pairs:
+                        fut = executor.submit(
+                            _run_single_pair, node_a, node_b, link_gbps,
+                            binary, timeout, extra_args, engine=engine,
                         )
-                    else:
-                        failures += 1
-                        logger.warning(
-                            "FAIL %s ↔ %s run %d: %s",
-                            node_a, node_b, repeat, result["error"],
-                        )
+                        futures[fut] = (node_a, node_b)
 
-                    if progress_callback:
-                        progress_callback(completed, total_runs, node_a, node_b, repeat, result["ok"])
+                    for fut in as_completed(futures):
+                        node_a, node_b = futures[fut]
+                        result = fut.result()
+                        completed += 1
 
-        if cancelled:
-            break
+                        if result["ok"]:
+                            mid = result["parsed"]["midpoint"]
+                            insert_pair_result(
+                                conn,
+                                experiment_id,
+                                node_a,
+                                node_b,
+                                repeat,
+                                mid["latency_us"],
+                                mid["uni_gbps"],
+                                mid["bidi_gbps"],
+                                result["parsed"]["all_sizes"],
+                            )
+                        else:
+                            failures += 1
+                            logger.warning(
+                                "FAIL %s ↔ %s run %d: %s",
+                                node_a, node_b, repeat, result["error"],
+                            )
 
-    # Compute summaries for whatever results were collected
-    compute_and_store_summary(conn, experiment_id)
-    conn.close()
+                        if progress_callback:
+                            progress_callback(completed, total_runs, node_a, node_b, repeat, result["ok"])
+
+                if cancelled:
+                    break
+        compute_and_store_summary(conn, experiment_id)
 
     if cancelled:
         raise ExperimentCancelled(experiment_id)
@@ -234,7 +234,7 @@ def adaptive_retest(
     link_gbps: float = 100.0,
     progress_callback=None,
     cancel_event: threading.Event | None = None,
-    engine: str = "mpi_fabric_check",
+    engine: str | None = None,
 ) -> int:
     """Re-test the worst-performing pairs from an existing experiment.
 
@@ -242,16 +242,25 @@ def adaptive_retest(
     *extra_repeats* additional tests on just those pairs. Results are
     appended to the same experiment.
     """
-    from .db import get_pair_summary
+    from .db import experiment_busy, get_experiment_by_id, get_pair_summary
+
+    conn = get_connection(db_path)
+    init_db(conn)
+    exp = get_experiment_by_id(conn, experiment_id)
+    if not exp or experiment_busy(conn, experiment_id):
+        conn.close()
+        raise ValueError("Select an existing experiment that is no longer running.")
+    if engine is not None and engine != exp["engine"]:
+        conn.close()
+        raise ValueError(f"Re-tests must use the original engine ({exp['engine']}).")
+    engine = exp["engine"]
 
     if engine == "osu":
         binary = binary or str(DEFAULT_OSU_DIR)
     else:
         binary = binary or str(_DEFAULT_BINARY)
 
-    conn = get_connection(db_path)
-    init_db(conn)
-    summaries = get_pair_summary(conn, experiment_id)
+    summaries = [s for s in get_pair_summary(conn, experiment_id) if s.get(metric) is not None]
 
     if not summaries:
         conn.close()

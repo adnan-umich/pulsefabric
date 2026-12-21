@@ -98,7 +98,7 @@ def predict_failures(
     predictions: list[PairPrediction] = []
 
     for node_a, node_b in pairs:
-        history = get_pair_history(conn, node_a, node_b)
+        history = get_pair_history(conn, node_a, node_b, engine=experiments[0]["engine"])
         values = [h[metric] for h in history if h.get(metric) is not None]
 
         if len(values) < min_history:

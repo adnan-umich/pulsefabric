@@ -1,17 +1,20 @@
 """PulseFabric interactive dashboard — heatmap, drill-down, job submission, statistics."""
 
-import threading
+from contextlib import closing
+import sqlite3
+from pathlib import Path
+
+from .comparison import compare, HISTORY
 
 import numpy as np
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, State, callback_context, dcc, html, no_update, clientside_callback
+from dash import Dash, Input, Output, State, callback_context, dcc, html, no_update
 
 from .db import (
     delete_experiment,
     get_connection,
     get_experiment_by_id,
     get_experiments,
-    get_nodes_for_experiment,
     get_pair_full_results,
     get_pair_history,
     get_pair_runs,
@@ -20,93 +23,7 @@ from .db import (
 )
 from .topology import get_topology, rack_for_node, nodes_by_rack
 from .health import compute_health_score, format_health_badge
-from .jobqueue import enqueue_job, update_job, init_job_queue
-
-# ═══════════════════════════════════════════════════════════════════════
-# Background job state
-# ═══════════════════════════════════════════════════════════════════════
-
-_lock = threading.Lock()
-_job = dict(status="idle", progress=0, total=0, msg="", exp_id=None, error=None)
-_cancel_event = threading.Event()
-
-
-def _reset():
-    _cancel_event.clear()
-    with _lock:
-        _job.update(status="idle", progress=0, total=0, msg="", exp_id=None, error=None)
-
-
-def _run_bg(partition, repeats, link_gbps, max_parallel, timeout, sample_pct, seed, db_path, engine="mpi_fabric_check"):
-    from .discover import discover_nodes, sample_nodes
-    from .runner import ExperimentCancelled, run_experiment
-
-    # persist job submission
-    init_job_queue(db_path)
-    job_id = enqueue_job(
-        partition=partition, repeats=repeats, link_gbps=link_gbps,
-        max_parallel=max_parallel, timeout=timeout, sample_pct=sample_pct,
-        seed=seed, engine=engine, db_path=db_path,
-    )
-
-    try:
-        update_job(job_id, status="running", db_path=db_path)
-        with _lock:
-            _job.update(status="discovering", msg=f"Discovering nodes in '{partition}'\u2026")
-
-        nodes = discover_nodes(partition)
-        if len(nodes) < 2:
-            with _lock:
-                _job.update(status="error", error=f"Need \u2265 2 nodes, found {len(nodes)}")
-            update_job(job_id, status="error", message=f"Need >= 2 nodes, found {len(nodes)}", db_path=db_path)
-            return
-
-        if sample_pct < 100.0:
-            nodes = sample_nodes(nodes, percent=sample_pct, seed=seed)
-
-        n = len(nodes)
-        npairs = n * (n - 1) // 2
-        total = npairs * repeats
-
-        with _lock:
-            _job.update(
-                status="running", total=total, progress=0,
-                msg=f"Running: {n} nodes, {npairs} pairs \u00d7 {repeats} repeats \u2026",
-            )
-
-        def _cb(done, tot, a, b, rep, ok):
-            mark = "\u2713" if ok else "\u2717"
-            with _lock:
-                _job["progress"] = done
-                _job["msg"] = f"[{done}/{tot}] {a} \u2194 {b}  rep {rep}  {mark}"
-
-        eid = run_experiment(
-            nodes=nodes, partition=partition, repeats=repeats, link_gbps=link_gbps,
-            max_parallel=max_parallel, db_path=db_path, timeout=timeout,
-            progress_callback=_cb, cancel_event=_cancel_event,
-            engine=engine,
-        )
-
-        with _lock:
-            _job.update(
-                status="complete", exp_id=eid,
-                msg=f"Experiment #{eid} complete  ({n} nodes, {npairs} pairs)",
-            )
-        update_job(job_id, status="complete", experiment_id=eid,
-                   message=f"Experiment #{eid} complete", db_path=db_path)
-    except ExperimentCancelled as exc:
-        eid = exc.args[0] if exc.args else None
-        with _lock:
-            _job.update(
-                status="stopped", exp_id=eid,
-                msg=f"Experiment #{eid} stopped by user (partial results saved)",
-            )
-        update_job(job_id, status="stopped", experiment_id=eid,
-                   message=f"Stopped by user", db_path=db_path)
-    except Exception as exc:
-        with _lock:
-            _job.update(status="error", error=str(exc), msg=f"Error: {exc}")
-        update_job(job_id, status="error", message=str(exc), db_path=db_path)
+from .jobqueue import ACTIVE, current_job, init_job_queue, request_stop, submit_job, get_job_history
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -174,6 +91,10 @@ _BTN = dict(
 # ═══════════════════════════════════════════════════════════════════════
 
 def create_app(db_path: str) -> Dash:
+    db_path = str(Path(db_path).resolve())
+    with closing(get_connection(db_path)) as conn:
+        init_db(conn)
+    init_job_queue(db_path)
     app = Dash(__name__, title="PulseFabric", suppress_callback_exceptions=True)
 
     # ─────────────────── layout ───────────────────
@@ -298,6 +219,7 @@ def create_app(db_path: str) -> Dash:
                 ],
             ),
             dcc.Download(id="download-csv"),
+            dcc.Store(id="delete-target"),
             dcc.ConfirmDialog(
                 id="delete-confirm",
                 message="Are you sure you want to delete this experiment? This cannot be undone.",
@@ -386,7 +308,12 @@ def create_app(db_path: str) -> Dash:
                 ],
             ),
 
-            # ── job progress panel (hidden) ──
+            html.Div(id="submission", role="status", style=dict(marginBottom="10px")),
+            html.Details([html.Summary("Recent jobs"), html.Div(id="job-history")],
+                         style=dict(marginBottom="12px", overflowX="auto")),
+            dcc.Store(id="active-job"),
+            dcc.Store(id="stop-target"),
+            dcc.ConfirmDialog(id="confirm-stop"),
             html.Div(
                 id="job-progress",
                 style=dict(display="none"),
@@ -476,7 +403,7 @@ def create_app(db_path: str) -> Dash:
                         dcc.Dropdown(id="diff-exp-a", style=dict(width="320px")),
                     ]),
                     html.Div([
-                        html.Label("Experiment B"),
+                        html.Label("Experiment B or history"),
                         dcc.Dropdown(id="diff-exp-b", style=dict(width="320px")),
                     ]),
                     html.Div([
@@ -488,6 +415,9 @@ def create_app(db_path: str) -> Dash:
                         ),
                     ]),
                 ]),
+                html.P("Only shared node pairs with the same engine are compared. Node counts can differ."),
+                html.Button("Export matched pairs as CSV", id="diff-export", style=_BTN),
+                dcc.Download(id="diff-download"),
                 dcc.Loading(type="circle", children=dcc.Graph(id="diff-heatmap")),
                 html.Div(id="diff-summary", style=dict(marginTop="8px")),
             ], open=False),
@@ -517,7 +447,7 @@ def create_app(db_path: str) -> Dash:
             dcc.Store(id="db-path", data=db_path),
             dcc.Store(id="clicked-pair"),
             dcc.Store(id="job-done", data=0),
-            dcc.Interval(id="job-tick", interval=800, disabled=True),
+            dcc.Interval(id="job-tick", interval=2000),
             dcc.Interval(id="live-tick", interval=3000, disabled=True),
         ],
     )
@@ -548,9 +478,7 @@ def create_app(db_path: str) -> Dash:
             )
             for e in exps
         ]
-        with _lock:
-            new_id = _job.get("exp_id")
-        val = new_id if new_id else (opts[0]["value"] if opts else None)
+        val = opts[0]["value"] if opts else None
         return opts, val
 
     # 2. Heatmap/Chord + experiment-level summary
@@ -572,12 +500,12 @@ def create_app(db_path: str) -> Dash:
             return empty, ""
 
         conn = get_connection(dbp)
-        nodes = get_nodes_for_experiment(conn, eid)
         summaries = get_pair_summary(conn, eid)
+        nodes = sorted({s[k] for s in summaries for k in ("node_a", "node_b")})
         conn.close()
 
         if not nodes:
-            return empty, ""
+            return empty.update_layout(title="No successful pair measurements saved yet"), ""
 
         n = len(nodes)
         idx = {nd: i for i, nd in enumerate(nodes)}
@@ -591,6 +519,8 @@ def create_app(db_path: str) -> Dash:
             if i is None or j is None:
                 continue
             v = s[metric]
+            if v is None or not np.isfinite(v):
+                continue
             sd = s.get(std_k, 0) or 0
             # lower triangle only: ensure row > col
             r, c = (i, j) if i > j else (j, i)
@@ -712,7 +642,7 @@ def create_app(db_path: str) -> Dash:
                 title=f"Node-to-Node {_PRETTY.get(metric, metric)}",
                 xaxis=dict(title="Node", tickangle=45, dtick=1),
                 yaxis=dict(title="Node", autorange="reversed", dtick=1),
-                height=max(500, 60 * n), width=max(600, 60 * n),
+                height=min(1200, max(500, 60 * n)), width=min(1600, max(600, 60 * n)),
                 clickmode="event",
                 shapes=shapes,
                 annotations=annotations,
@@ -740,6 +670,8 @@ def create_app(db_path: str) -> Dash:
                 ("CV", f"{st['cv']:.1f}%"),
                 ("Outlier Pairs", f"{st['outliers']}"),
             ]
+            if any(s.get("provisional") for s in summaries):
+                cards.append(("Provisional", "From saved runs"))
             if worst:
                 cards.append(("Worst Pair", worst))
 
@@ -767,10 +699,10 @@ def create_app(db_path: str) -> Dash:
     @app.callback(
         Output("clicked-pair", "data"),
         Input("heatmap", "clickData"),
-        State("exp-dd", "value"),
+        Input("exp-dd", "value"),
     )
     def cb_click(cd, eid):
-        if not cd or eid is None:
+        if callback_context.triggered_id == "exp-dd" or not cd or eid is None:
             return None
         pt = cd["points"][0]
         a, b = pt["y"], pt["x"]
@@ -805,10 +737,16 @@ def create_app(db_path: str) -> Dash:
 
         conn = get_connection(dbp)
         runs = get_pair_runs(conn, eid, na, nb)
-        history = get_pair_history(conn, na, nb)
+        experiment = get_experiment_by_id(conn, eid)
+        if not experiment:
+            conn.close()
+            return hide, "", ef, ef, ef, ef, "", ""
+        engine = experiment["engine"]
+        history = get_pair_history(conn, na, nb, engine=engine)
         full_runs = get_pair_full_results(conn, eid, na, nb)
         conn.close()
 
+        runs = [r for r in runs if r[rk] is not None and np.isfinite(r[rk])]
         if not runs:
             return hide, "", ef, ef, ef, ef, "", ""
 
@@ -840,6 +778,7 @@ def create_app(db_path: str) -> Dash:
                            height=320, margin=dict(t=40, b=40))
 
         # ── trend ──
+        selected = next((i for i, h in enumerate(history) if h["experiment_id"] == eid), None)
         if history:
             ts = [h["timestamp"][:19] for h in history]
             avgs = [h[metric] for h in history]
@@ -850,10 +789,9 @@ def create_app(db_path: str) -> Dash:
                 error_y=dict(type="data", array=stds, visible=True),
                 marker=dict(size=7),
             ))
-            ci = next((i for i, h in enumerate(history) if h["experiment_id"] == eid), None)
-            if ci is not None:
+            if selected is not None:
                 tfig.add_trace(go.Scatter(
-                    x=[ts[ci]], y=[avgs[ci]], mode="markers",
+                    x=[ts[selected]], y=[avgs[selected]], mode="markers",
                     marker=dict(size=14, color="red", symbol="star"), name="Current",
                 ))
             tfig.update_layout(title="Historical Trend", yaxis_title=label,
@@ -898,14 +836,12 @@ def create_app(db_path: str) -> Dash:
         # ── comparison ──
         cmp = []
 
-        if len(history) >= 2:
-            cur_h = next((h for h in history if h["experiment_id"] == eid), None)
-            prev_list = [h for h in history if h["experiment_id"] != eid]
-
-            if cur_h and prev_list:
-                prev = prev_list[-1]
+        if selected is not None:
+            earlier = [h for h in history[:selected] if h[metric] is not None]
+            if earlier:
+                prev = earlier[-1]
                 pv = prev[metric]
-                if pv and pv != 0:
+                if pv:
                     delta = (avg - pv) / abs(pv) * 100
                     direction = "higher" if delta > 0 else "lower"
                     if "latency" in metric:
@@ -914,14 +850,17 @@ def create_app(db_path: str) -> Dash:
                         quality = "better" if delta > 0 else "worse"
                     qcolor = "#e74c3c" if quality == "worse" else "#27ae60"
 
+                    if delta == 0:
+                        direction, quality, qcolor = "unchanged", "equal", "#666"
+
                     conn2 = get_connection(dbp)
                     prev_runs = get_pair_runs(conn2, prev["experiment_id"], na, nb)
                     conn2.close()
-                    pvals = [r[rk] for r in prev_runs] if prev_runs else []
+                    pvals = [r[rk] for r in prev_runs if r[rk] is not None]
                     d = _cohens_d(values, pvals) if pvals else None
 
                     cmp.append(html.Div(style=dict(marginBottom="14px"), children=[
-                        html.Strong("vs. Previous Experiment"),
+                        html.Strong(f"Previous pair measurement · {prev['timestamp'][:19]}"),
                         html.P([
                             f"\u0394 {delta:+.1f} % ({direction})  ",
                             html.Span(
@@ -940,12 +879,13 @@ def create_app(db_path: str) -> Dash:
                         ),
                     ]))
 
-            all_avgs = [h[metric] for h in history if h[metric] is not None]
+            all_avgs = [h[metric] for h in history
+                        if h["experiment_id"] != eid and h[metric] is not None]
             if all_avgs:
                 at_mu = float(np.mean(all_avgs))
                 at_sd = float(np.std(all_avgs)) if len(all_avgs) > 1 else 0.0
-                delta_at = (avg - at_mu) / abs(at_mu) * 100 if at_mu else 0
-                zscore = (avg - at_mu) / at_sd if at_sd else 0
+                delta_at = f"{(avg - at_mu) / abs(at_mu) * 100:+.1f} %" if at_mu else "N/A"
+                zscore = f"{(avg - at_mu) / at_sd:+.2f}" if at_sd else "N/A"
 
                 if "latency" in metric:
                     better = sum(1 for x in all_avgs if x > avg) / len(all_avgs) * 100
@@ -953,19 +893,19 @@ def create_app(db_path: str) -> Dash:
                     better = sum(1 for x in all_avgs if x < avg) / len(all_avgs) * 100
 
                 cmp.append(html.Div(style=dict(marginBottom="14px"), children=[
-                    html.Strong("vs. All-Time"),
+                    html.Strong("Other measurements of this pair"),
                     html.P(
-                        f"All-time mean: {at_mu:.3f} \u00b1 {at_sd:.3f}  ({len(all_avgs)} experiments)",
+                        f"Mean: {at_mu:.3f} \u00b1 {at_sd:.3f}  (n = {len(all_avgs)})",
                         style=dict(margin="4px 0"),
                     ),
-                    html.P(f"\u0394 {delta_at:+.1f} %  |  z-score = {zscore:+.2f}",
+                    html.P(f"\u0394 {delta_at}  |  z-score = {zscore}",
                            style=dict(margin="4px 0")),
-                    html.P(f"Better than {better:.0f} % of experiments",
+                    html.P(f"Better than {better:.0f} % of other measurements",
                            style=dict(margin="4px 0")),
                 ]))
 
         if not cmp:
-            cmp = [html.P("Run more experiments to unlock comparisons.",
+            cmp = [html.P("No other measurement for this pair with the same engine.",
                           style=dict(color="#888"))]
         cmp_content = [html.H4("\U0001f4c8 Comparison", style=dict(marginTop="0"))] + cmp
 
@@ -990,7 +930,9 @@ def create_app(db_path: str) -> Dash:
         else:
             cfig.update_layout(title="No per-size data available", height=200)
 
-        title = f"{na} \u2194 {nb} \u2014 {label}"
+        title = f"{na} ↔ {nb} — {label} · {engine}"
+        if any(h.get("provisional") for h in history):
+            title += " · Includes provisional measurements"
         return dict(display="block"), title, hfig, bfig, tfig, cfig, stats_content, cmp_content
 
     # 5. Toggle job panel visibility
@@ -998,7 +940,6 @@ def create_app(db_path: str) -> Dash:
         Output("job-panel", "style"),
         Input("new-job-btn", "n_clicks"),
         Input("cancel-btn", "n_clicks"),
-        Input("submit-btn", "n_clicks"),
         prevent_initial_call=True,
     )
     def cb_toggle_panel(*_):
@@ -1013,8 +954,7 @@ def create_app(db_path: str) -> Dash:
 
     # 6. Submit new job / re-run
     @app.callback(
-        Output("job-progress", "style", allow_duplicate=True),
-        Output("job-tick", "disabled", allow_duplicate=True),
+        Output("submission", "children"),
         Input("submit-btn", "n_clicks"),
         Input("rerun-btn", "n_clicks"),
         State("job-partition", "value"),
@@ -1026,181 +966,118 @@ def create_app(db_path: str) -> Dash:
         State("job-seed", "value"),
         State("job-engine", "value"),
         State("exp-dd", "value"),
-        State("db-path", "data"),
         prevent_initial_call=True,
     )
-    def cb_submit(sub_n, rerun_n, partition, reps, link, par, tout, samp, seed, engine, eid, dbp):
+    def cb_submit(sub_n, rerun_n, partition, reps, link, par, tout, samp, seed, engine, eid):
         trig = (
             callback_context.triggered[0]["prop_id"].split(".")[0]
             if callback_context.triggered else ""
         )
 
-        with _lock:
-            if _job["status"] in ("discovering", "running"):
-                return no_update, no_update
-
-        prog = dict(
-            display="block", background="#fef9e7", borderRadius="8px",
-            padding="16px", marginBottom="16px", border="1px solid #f9e79f",
-        )
-
         if trig == "rerun-btn":
             if eid is None:
-                return no_update, no_update
-            conn = get_connection(dbp)
+                return "Select an existing experiment to re-run."
+            conn = get_connection(db_path)
             exp = get_experiment_by_id(conn, eid)
+            original = conn.execute(
+                "SELECT max_parallel, timeout, sample_pct, seed FROM job_queue "
+                "WHERE experiment_id=? ORDER BY id DESC LIMIT 1", (eid,)
+            ).fetchone()
             conn.close()
             if not exp:
-                return no_update, no_update
+                return "Select an existing experiment to re-run."
             partition = exp["partition"]
             reps = exp["repeats"]
             link = exp["link_gbps"]
             engine = exp.get("engine", "mpi_fabric_check")
-            par, tout, samp, seed = 12, 300, 100.0, None
-        else:
-            if not partition:
-                return no_update, no_update
+            par, tout, samp, seed = tuple(original) if original else (12, 300, 100.0, None)
+        try:
+            job_id = submit_job(db_path, partition, reps, link, par, tout, samp, seed, engine)
+        except (ValueError, OSError, sqlite3.Error, OverflowError) as exc:
+            return f"Submission failed — {exc}"
+        return f"Submitted job #{job_id} on {partition} ({engine})."
 
-        _reset()
-        threading.Thread(
-            target=_run_bg,
-            args=(
-                partition, int(reps or 5), float(link or 100),
-                int(par or 12), int(tout or 300),
-                float(samp or 100), int(seed) if seed else None,
-                dbp, engine or "mpi_fabric_check",
-            ),
-            daemon=True,
-        ).start()
-
-        return prog, False  # show progress, enable polling
-
-    # 7. Poll job progress
     @app.callback(
-        Output("job-lbl", "children"),
-        Output("job-pct", "children"),
-        Output("job-bar", "style"),
-        Output("job-msg", "children"),
-        Output("job-tick", "disabled"),
-        Output("job-progress", "style"),
-        Output("job-done", "data"),
-        Input("job-tick", "n_intervals"),
+        Output("job-lbl", "children"), Output("job-pct", "children"),
+        Output("job-bar", "style"), Output("job-msg", "children"),
+        Output("job-progress", "style"), Output("job-done", "data"),
+        Output("active-job", "data"), Output("stop-btn", "disabled"),
+        Output("submit-btn", "disabled"), Output("rerun-btn", "disabled"),
+        Output("live-tick", "disabled"),
+        Input("job-tick", "n_intervals"), Input("submission", "children"),
         State("job-done", "data"),
     )
-    def cb_poll(_, prev):
-        with _lock:
-            s = dict(_job)
+    def cb_poll(_, notice, prev):
+        job = current_job(db_path)
+        if not job:
+            return "", "", {}, "", dict(display="none"), no_update, None, True, False, False, True
+        status = job["status"]
+        active = status in ACTIVE
+        stopping = active and bool(job["stop_requested"])
+        pct = job["progress"] * 100 / job["total"] if job["total"] else 0
+        color = {"complete": "#27ae60", "error": "#c0392b", "stopped": "#d68910"}.get(status, "#2980b9")
+        bar = dict(height="100%", background=color, width=f"{pct:.1f}%")
+        panel = dict(display="block", padding="16px", marginBottom="16px",
+                     borderRadius="8px", border=f"1px solid {color}", background="#f8fafc")
+        label = f"Job #{job['id']} · {job['partition']} · {job['engine']} · {status.title()}"
+        msg = "Stop requested. Finishing current round…" if stopping else job["message"]
+        done = job["id"] if not active and prev != job["id"] else no_update
+        return (label, f"{pct:.0f} %", bar, msg or "Discovering nodes…", panel, done,
+                job["id"] if active else None, not active or stopping, active, active, not active)
 
-        pct = (s["progress"] / s["total"] * 100) if s["total"] else 0
-        bar = dict(
-            height="100%", borderRadius="4px",
-            transition="width .4s ease", width=f"{pct:.0f}%",
-        )
-        base = dict(borderRadius="8px", padding="16px", marginBottom="16px")
+    @app.callback(Output("confirm-stop", "displayed"), Output("confirm-stop", "message"),
+                  Output("stop-target", "data"), Input("stop-btn", "n_clicks"),
+                  State("active-job", "data"), prevent_initial_call=True)
+    def ask_stop(_, job_id):
+        return bool(job_id), f"Stop job #{job_id} after its current round and keep partial results?", job_id
 
-        if s["status"] == "idle":
-            return (
-                no_update, no_update, no_update, no_update,
-                True, {**base, "display": "none"}, no_update,
-            )
+    @app.callback(Output("submission", "children", allow_duplicate=True),
+                  Input("confirm-stop", "submit_n_clicks"), State("stop-target", "data"),
+                  prevent_initial_call=True)
+    def cb_stop(_, job_id):
+        if request_stop(db_path, job_id):
+            return f"Stop requested for job #{job_id}."
+        return "That job has already finished."
 
-        if s["status"] == "discovering":
-            bar.update(background="linear-gradient(90deg,#f39c12,#f1c40f)", width="100%")
-            return (
-                "\U0001f50d Discovering nodes\u2026", "",
-                bar, s["msg"], False,
-                {**base, "display": "block", "background": "#fef9e7", "border": "1px solid #f9e79f"},
-                no_update,
-            )
-
-        if s["status"] == "running":
-            bar["background"] = "linear-gradient(90deg,#3498db,#2ecc71)"
-            return (
-                "\U0001f504 Running\u2026", f"{pct:.0f} %",
-                bar, s["msg"], False,
-                {**base, "display": "block", "background": "#fef9e7", "border": "1px solid #f9e79f"},
-                no_update,
-            )
-
-        if s["status"] == "complete":
-            bar.update(background="#2ecc71", width="100%")
-            return (
-                "\u2705 Complete!", "100 %",
-                bar, s["msg"], True,
-                {**base, "display": "block", "background": "#eafaf1", "border": "1px solid #82e0aa"},
-                (prev or 0) + 1,
-            )
-
-        if s["status"] == "stopped":
-            bar.update(background="#f39c12")
-            return (
-                "\u23f9 Stopped", f"{pct:.0f} %",
-                bar, s["msg"], True,
-                {**base, "display": "block", "background": "#fef5e7", "border": "1px solid #f9cf58"},
-                (prev or 0) + 1,
-            )
-
-        # error
-        bar.update(background="#e74c3c", width="100%")
-        return (
-            "\u274c Error", "",
-            bar, s["error"] or s["msg"], True,
-            {**base, "display": "block", "background": "#fdedec", "border": "1px solid #f5b7b1"},
-            no_update,
-        )
-
-    # 8. Stop running job
-    @app.callback(
-        Output("job-lbl", "children", allow_duplicate=True),
-        Input("stop-btn", "n_clicks"),
-        prevent_initial_call=True,
-    )
-    def cb_stop(_):
-        with _lock:
-            if _job["status"] not in ("discovering", "running"):
-                return no_update
-        _cancel_event.set()
-        with _lock:
-            _job["msg"] = "Stopping after current round…"
-        return "\u23f3 Stopping\u2026"
-
-    # 8b. Enable/disable live heatmap refresh based on job status
-    @app.callback(
-        Output("live-tick", "disabled"),
-        Input("job-tick", "n_intervals"),
-        Input("job-tick", "disabled"),
-    )
-    def cb_live_toggle(_n, tick_disabled):
-        with _lock:
-            running = _job["status"] in ("discovering", "running")
-        return not running
+    @app.callback(Output("job-history", "children"), Input("job-done", "data"),
+                  Input("active-job", "data"))
+    def recent_jobs(_, active):
+        jobs = get_job_history(db_path, limit=15)
+        return html.Table([
+            html.Thead(html.Tr([html.Th(t) for t in
+                                ("Job", "Submitted (UTC)", "Partition", "Engine", "Status", "Experiment", "Details")])),
+            html.Tbody([html.Tr([html.Td(v) for v in (
+                j["id"], j["created_at"][:19], j["partition"], j["engine"], j["status"],
+                j["experiment_id"] or "—", j["message"] or "—")]) for j in jobs])
+        ], style=dict(width="100%", textAlign="left"))
 
     # 9. Delete experiment — trigger confirm dialog
     @app.callback(
         Output("delete-confirm", "displayed"),
+        Output("delete-confirm", "message"),
+        Output("delete-target", "data"),
         Input("delete-btn", "n_clicks"),
         State("exp-dd", "value"),
         prevent_initial_call=True,
     )
     def cb_delete_ask(_, eid):
-        if eid is None:
-            return False
-        return True
+        return eid is not None, f"Delete experiment #{eid} and all its results permanently?", eid
 
     # 10. Delete experiment — confirmed
     @app.callback(
         Output("exp-dd", "options", allow_duplicate=True),
         Output("exp-dd", "value", allow_duplicate=True),
         Input("delete-confirm", "submit_n_clicks"),
-        State("exp-dd", "value"),
-        State("db-path", "data"),
+        State("delete-target", "data"),
         prevent_initial_call=True,
     )
-    def cb_delete_confirmed(_, eid, dbp):
+    def cb_delete_confirmed(_, eid):
         if eid is None:
             return no_update, no_update
-        conn = get_connection(dbp)
-        delete_experiment(conn, eid)
+        conn = get_connection(db_path)
+        if not delete_experiment(conn, eid):
+            conn.close()
+            return no_update, no_update
         exps = get_experiments(conn)
         conn.close()
         opts = [
@@ -1222,9 +1099,14 @@ def create_app(db_path: str) -> Dash:
         Output("diff-exp-a", "options"),
         Output("diff-exp-b", "options"),
         Input("exp-dd", "options"),
+        Input("diff-exp-a", "value"),
     )
-    def cb_diff_opts(opts):
-        return opts, opts
+    def cb_diff_opts(opts, a):
+        with closing(get_connection(db_path)) as conn:
+            engines = {e["id"]: e["engine"] for e in get_experiments(conn)}
+        choices = [o for o in (opts or []) if o["value"] != a and
+                   (a is None or engines.get(o["value"]) == engines.get(a))]
+        return opts, [dict(label="All other same-engine experiments (pair mean)", value=HISTORY), *choices]
 
     # 11b. CSV export download
     @app.callback(
@@ -1257,84 +1139,96 @@ def create_app(db_path: str) -> Dash:
                              xaxis=dict(visible=False), yaxis=dict(visible=False))
             return ef, ""
 
-        conn = get_connection(dbp)
-        sum_a = {(s["node_a"], s["node_b"]): s for s in get_pair_summary(conn, eid_a)}
-        sum_b = {(s["node_a"], s["node_b"]): s for s in get_pair_summary(conn, eid_b)}
-        conn.close()
+        try:
+            with closing(get_connection(db_path)) as conn:
+                conn.execute("BEGIN")
+                result = compare(conn, eid_a, eid_b, metric)
+        except ValueError as exc:
+            return ef.update_layout(title=str(exc), height=280), ""
+        rows = result["rows"]
+        coverage = (f"{result['engine']} · Shared nodes {result['shared_nodes']} · {len(rows)} matched pairs · "
+                    f"{result['only_a']} only in A · {result['only_b']} only in B · "
+                    f"{result['missing']} missing metric")
+        provisional = sum(r["provisional"] for r in rows)
+        if provisional:
+            coverage += f" · {provisional} provisional pairs computed from saved runs"
+        if not rows:
+            return ef.update_layout(title="No shared pairs with valid measurements", height=280), coverage
 
-        common_pairs = sorted(set(sum_a.keys()) & set(sum_b.keys()))
-        if not common_pairs:
-            ef.update_layout(title="No common pairs between experiments", height=300,
-                             xaxis=dict(visible=False), yaxis=dict(visible=False))
-            return ef, ""
+        nodes = sorted({r[k] for r in rows for k in ("node_a", "node_b")})
+        n = len(nodes)
+        # Avoid allocating a dense matrix for large or sparse clusters.
+        if n <= 300:
+            idx = {node: i for i, node in enumerate(nodes)}
+            z = np.full((n, n), np.nan)
+            hover = [[""] * n for _ in nodes]
+            for r in rows:
+                i, j = idx[r["node_a"]], idx[r["node_b"]]
+                pct = f"{r['percent']:+.1f}%" if r["percent"] is not None else "N/A"
+                z[j, i] = r["delta"]
+                hover[j][i] = (f"{nodes[i]} ↔ {nodes[j]}<br>A {r['a']:.3f} · B {r['b']:.3f}"
+                               f"<br>Δ {r['delta']:+.3f} ({pct}) · {r['outcome']}")
+            limit = max(abs(r["delta"]) for r in rows) or 1
+            fig = go.Figure(go.Heatmap(
+                x=nodes, y=nodes, z=z, text=hover, hoverinfo="text", hoverongaps=False,
+                colorscale="RdBu_r" if metric == "avg_latency" else "RdBu",
+                zmin=-limit, zmax=limit, colorbar=dict(title="Δ")))
+            fig.update_yaxes(autorange="reversed", type="category")
+            fig.update_xaxes(tickangle=45, type="category")
+        else:
+            limit = max(abs(r["delta"]) for r in rows) or 1
+            fig = go.Figure(go.Scattergl(
+                x=[r["node_a"] for r in rows], y=[r["node_b"] for r in rows],
+                mode="markers", marker=dict(
+                    symbol="square", size=4, color=[r["delta"] for r in rows],
+                    colorscale="RdBu_r" if metric == "avg_latency" else "RdBu",
+                    cmin=-limit, cmax=limit, showscale=True, colorbar=dict(title="Δ")),
+                hovertemplate="%{x} ↔ %{y}<br>Δ %{marker.color:+.3f}<extra></extra>"))
+            fig.update_xaxes(type="category", categoryorder="array", categoryarray=nodes)
+            fig.update_yaxes(type="category", categoryorder="array", categoryarray=nodes, autorange="reversed")
+        target = "Other same-engine mean" if eid_b == HISTORY else f"#{eid_b}"
+        fig.update_layout(title=f"{target} − #{eid_a} · {_PRETTY[metric]}",
+                          height=min(900, max(440, 24 * n)))
+        deltas = [r["delta"] for r in rows]
+        stats = [(name, sum(r["outcome"] == name for r in rows))
+                 for name in ("Improved", "Unchanged", "Degraded")]
+        stats.extend([("Mean Δ", f"{np.mean(deltas):+.3f}"), ("Median Δ", f"{np.median(deltas):+.3f}")])
+        return fig, html.Div([
+            html.P(coverage),
+            html.Div([html.Div([html.Small(k), html.H3(str(v))], style=_CARD) for k, v in stats],
+                     style=dict(display="flex", gap="12px", flexWrap="wrap")),
+            html.P("B − A, largest regressions first. B count is the number of contributing experiments. "
+                   "Percent change is unavailable when A is zero."),
+            html.Table([
+                html.Thead(html.Tr([html.Th(t) for t in ("Pair", "A", "B", "B count", "Δ", "Δ %", "Result")])),
+                html.Tbody([html.Tr([html.Td(v) for v in (
+                    f"{r['node_a']} ↔ {r['node_b']}", f"{r['a']:.3f}", f"{r['b']:.3f}",
+                    r["samples_b"], f"{r['delta']:+.3f}",
+                    f"{r['percent']:+.1f}%" if r["percent"] is not None else "—", r["outcome"])])
+                    for r in rows[:50]])
+            ], style=dict(width="100%", textAlign="left")),
+            html.Small(f"Showing {min(50, len(rows))} of {len(rows)} matched pairs. Export for all rows."),
+        ])
 
-        all_nodes = sorted({n for pair in common_pairs for n in pair})
-        n = len(all_nodes)
-        idx = {nd: i for i, nd in enumerate(all_nodes)}
-        mat = np.full((n, n), np.nan)
-        hov = [[""] * n for _ in range(n)]
-
-        diffs = []
-        for (na, nb) in common_pairs:
-            va = sum_a[(na, nb)][metric]
-            vb = sum_b[(na, nb)][metric]
-            if va is None or vb is None:
-                continue
-            # Diff: B - A (positive = B is higher)
-            d = vb - va
-            diffs.append(d)
-            i, j = idx.get(na), idx.get(nb)
-            if i is None or j is None:
-                continue
-            r, c = (i, j) if i > j else (j, i)
-            mat[r][c] = d
-            pct = (d / abs(va) * 100) if va else 0
-            hov[r][c] = (
-                f"{na} ↔ {nb}<br>"
-                f"A: {va:.3f}  B: {vb:.3f}<br>"
-                f"Δ: {d:+.3f} ({pct:+.1f}%)"
-            )
-
-        fig = go.Figure(data=go.Heatmap(
-            z=mat, x=all_nodes, y=all_nodes, text=hov, hoverinfo="text",
-            colorscale="RdBu", zmid=0,
-            colorbar=dict(title=f"Δ {_PRETTY.get(metric, metric)}"),
-        ))
-        fig.update_layout(
-            title=f"Diff: Exp #{eid_b} − Exp #{eid_a}  ({_PRETTY.get(metric, metric)})",
-            xaxis=dict(title="Node", tickangle=45, dtick=1),
-            yaxis=dict(title="Node", autorange="reversed", dtick=1),
-            height=max(500, 60 * n), width=max(600, 60 * n),
-        )
-
-        # summary stats
-        summary = ""
-        if diffs:
-            arr = np.array(diffs)
-            improved = np.sum(arr < 0) if "latency" in metric else np.sum(arr > 0)
-            degraded = len(arr) - int(improved)
-            summary = html.Div(
-                style=dict(display="flex", gap="12px", flexWrap="wrap"),
-                children=[
-                    html.Div(style=_CARD, children=[
-                        html.Div("Common Pairs", style=dict(fontSize="11px", color="#888")),
-                        html.Div(str(len(diffs)), style=dict(fontSize="18px", fontWeight="700")),
-                    ]),
-                    html.Div(style=_CARD, children=[
-                        html.Div("Improved", style=dict(fontSize="11px", color="#888")),
-                        html.Div(str(int(improved)), style=dict(fontSize="18px", fontWeight="700", color="#27ae60")),
-                    ]),
-                    html.Div(style=_CARD, children=[
-                        html.Div("Degraded", style=dict(fontSize="11px", color="#888")),
-                        html.Div(str(degraded), style=dict(fontSize="18px", fontWeight="700", color="#e74c3c")),
-                    ]),
-                    html.Div(style=_CARD, children=[
-                        html.Div("Mean Δ", style=dict(fontSize="11px", color="#888")),
-                        html.Div(f"{float(np.mean(arr)):+.3f}", style=dict(fontSize="18px", fontWeight="700")),
-                    ]),
-                ],
-            )
-        return fig, summary
+    @app.callback(Output("diff-download", "data"), Input("diff-export", "n_clicks"),
+                  State("diff-exp-a", "value"), State("diff-exp-b", "value"),
+                  State("diff-metric", "value"), prevent_initial_call=True)
+    def export_diff(_, a, b, metric):
+        import csv
+        import io
+        try:
+            with closing(get_connection(db_path)) as conn:
+                conn.execute("BEGIN")
+                rows = compare(conn, a, b, metric)["rows"]
+        except ValueError:
+            return no_update
+        if not rows:
+            return no_update
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+        return dict(content=stream.getvalue(), filename=f"diff_{a}_{b}_{metric}.csv")
 
     # 12b. Predictive analysis
     @app.callback(
